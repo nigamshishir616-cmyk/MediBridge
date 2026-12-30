@@ -1,0 +1,33 @@
+{
+  "id": "/",
+  "name": "MediBridge",
+  "short_name": "MediBridge",
+  "description": "Unused bulk medicine donation exchange with OCR scanning, prescription verification, FEFO priority dispensing, and anomaly flagging.",
+  "theme_color": "#0F5C4D",
+  "background_color": "#F7F8F9",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "start_url": "/",
+  "scope": "/",
+  "categories": ["medical", "health", "utilities"],
+  "icons": [
+    {
+      "src": "/pwa-192x192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/pwa-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/pwa-maskable-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ]
+}
