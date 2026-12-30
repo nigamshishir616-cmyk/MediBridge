@@ -14,7 +14,19 @@ const execFileAsync = promisify(execFile);
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const PORT = Number(process.env.PORT) || 3000;
+function resolvePort(): number {
+  const portArgIndex = process.argv.indexOf('--port');
+  if (portArgIndex !== -1 && process.argv[portArgIndex + 1]) {
+    const val = Number(process.argv[portArgIndex + 1]);
+    if (!Number.isNaN(val) && val > 0) return val;
+  }
+  if (process.env.NODE_ENV === 'production') {
+    return Number(process.env.PORT) || 8080;
+  }
+  return 3000;
+}
+
+const PORT = resolvePort();
 const app = express();
 
 // 28 MB JSON limit accommodates up to 20 MB raw photo/PDF base64 payloads.
@@ -474,6 +486,36 @@ async function withRetry<T>(fn: () => Promise<T>, attempts = 3): Promise<T> {
   throw lastErr;
 }
 
+// Executes an interaction with gemini-3.5-flash and automatically falls back to
+// gemini-3.5-flash-lite if any rate limits or quota boundaries are encountered.
+async function executeWithModelFallback(
+  ai: GoogleGenAI,
+  interactionConfig: Record<string, unknown>
+) {
+  try {
+    return await withRetry(() =>
+      ai.interactions.create({
+        ...interactionConfig,
+        model: (interactionConfig.model as string) || 'gemini-3.5-flash',
+      } as any)
+    );
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (/429|RESOURCE_EXHAUSTED|rate limit|quota|limit exceeded/i.test(msg)) {
+      console.warn(
+        'Primary model rate limit encountered. Auto-fallback to gemini-3.5-flash-lite...'
+      );
+      return await withRetry(() =>
+        ai.interactions.create({
+          ...interactionConfig,
+          model: 'gemini-3.5-flash-lite',
+        } as any)
+      );
+    }
+    throw err;
+  }
+}
+
 function parseJsonResponse<T>(text: string | undefined, fallbackMsg: string): T {
   if (!text || !text.trim()) {
     throw new Error(fallbackMsg);
@@ -490,6 +532,13 @@ function parseJsonResponse<T>(text: string | undefined, fallbackMsg: string): T 
 function sendRouteError(res: Response, err: unknown, fallbackMessage: string): void {
   if (err instanceof HttpError) {
     res.status(err.statusCode).json({ error: err.message });
+    return;
+  }
+  const msg = err instanceof Error ? err.message : String(err);
+  if (/429|RESOURCE_EXHAUSTED|rate limit|quota/i.test(msg)) {
+    res.status(429).json({
+      error: 'AI rate limit exceeded (429). Please wait 10–20 seconds and try scanning again.',
+    });
     return;
   }
   console.error(fallbackMessage, err);
@@ -511,13 +560,9 @@ app.post('/api/ai/scan-medicine', async (req: Request, res: Response) => {
     const media = await normalizeMediaForGemini(imageBase64, mimeType);
     const ai = getGeminiClient();
 
-    const interaction = await withRetry(() =>
-      ai.interactions.create({
-        model: 'gemini-helium',
-        store: false,
-        generation_config: {
-          thinking_level: 'high',
-        },
+    const interaction = await executeWithModelFallback(ai, {
+      model: 'gemini-3.5-flash',
+      store: false,
         system_instruction:
           'You are MediBridge OCR Agent, a precision clinical pharmaceutical packaging inspector. ' +
           'Read every printed, embossed, dot-matrix, stamped, foil, curved, or rotated character carefully before returning JSON. ' +
@@ -632,7 +677,7 @@ app.post('/api/ai/scan-medicine', async (req: Request, res: Response) => {
             ],
           },
         },
-      })
+      }
     );
 
     const parsed = parseJsonResponse<Record<string, unknown>>(
@@ -671,13 +716,9 @@ app.post('/api/ai/verify-prescription', async (req: Request, res: Response) => {
     const todayIso = new Date().toISOString().slice(0, 10);
     const ai = getGeminiClient();
 
-    const interaction = await withRetry(() =>
-      ai.interactions.create({
-        model: 'gemini-helium',
-        store: false,
-        generation_config: {
-          thinking_level: 'high',
-        },
+    const interaction = await executeWithModelFallback(ai, {
+      model: 'gemini-3.5-flash',
+      store: false,
         system_instruction:
           'You are MediBridge Prescription Verification OCR Agent. Today is ' +
           todayIso +
@@ -757,7 +798,7 @@ app.post('/api/ai/verify-prescription', async (req: Request, res: Response) => {
             ],
           },
         },
-      })
+      }
     );
 
     const parsed = parseJsonResponse<Record<string, unknown>>(
@@ -785,10 +826,9 @@ app.post('/api/ai/audit-anomaly', async (req: Request, res: Response) => {
     }
 
     const ai = getGeminiClient();
-    const interaction = await withRetry(() =>
-      ai.interactions.create({
-        model: 'gemini-helium',
-        store: false,
+    const interaction = await executeWithModelFallback(ai, {
+      model: 'gemini-3.5-flash',
+      store: false,
         system_instruction:
           'You are MediBridge Risk & Integrity Auditor. Review a medicine donation listing or allocation request for potential safety risks, fraud, hoarding, duplicate lots, controlled substance diversion, or OCR tampering. Return a concise, objective risk assessment and recommended action for a pharmacist/moderator.',
         input:
@@ -808,7 +848,7 @@ app.post('/api/ai/audit-anomaly', async (req: Request, res: Response) => {
             required: ['riskLevel', 'findings', 'recommendedAction'],
           },
         },
-      })
+      }
     );
 
     const parsed = parseJsonResponse<Record<string, unknown>>(
@@ -843,9 +883,13 @@ if (!isProd) {
         next();
         return;
       }
-      const patched = transformed.code.replace(
+      let patched = transformed.code.replace(
         'transport.connect(createHMRHandler(handleMessage));',
         '/* HMR WebSocket disabled in proxy dev mode */'
+      );
+      patched = patched.replace(
+        /registerDevSW\([^)]*\)/g,
+        '/* registerDevSW disabled */'
       );
       res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
       res.setHeader('Cache-Control', 'no-cache');

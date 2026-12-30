@@ -160,13 +160,13 @@ export const BrowseView: React.FC<BrowseViewProps> = ({
             <div className="lg:col-span-6 flex flex-col justify-center">
               <div className="inline-flex items-center gap-2 text-xs font-semibold text-[#0F5C4D] w-fit">
                 <ShieldCheck className="w-4 h-4 shrink-0" strokeWidth={2} />
-                <span>FEFO Priority · AI OCR Verified · 6+ Mo Validity</span>
+                <span>100% Free for Needy · AI OCR Verified · 6+ Mo Validity</span>
               </div>
               <h1 className="mt-4 font-display text-[clamp(2.35rem,4.4vw,3.6rem)] leading-[1.06] font-medium tracking-[-0.025em] text-[#0F1B24]">
-                Redirect unused bulk medicine before it expires.
+                Redirect unused bulk medicine to those who need them—free.
               </h1>
               <p className="mt-5 text-base sm:text-[17px] leading-[1.65] text-[#465764] max-w-[54ch]">
-                Scan medicine boxes in any photo format to extract salts and expiry dates instantly, verify prescriptions with OCR, and dispatch valid 6+ month lots in First Expire First Out (FEFO) order while screening anomalies automatically.
+                MediBridge connects generous donors with clinics and patients in need. Every verified, factory-sealed bulk medicine is dispensed <strong className="text-[#0F5C4D] font-semibold">100% free of charge</strong> in First Expire First Out (FEFO) order, backed by instant OCR box &amp; prescription screening.
               </p>
               <div className="mt-8 flex flex-wrap items-center gap-3">
                 <button

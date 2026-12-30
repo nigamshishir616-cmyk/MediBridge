@@ -23,6 +23,7 @@ import {
   toggleListingStatus,
   updateRequestStatus,
 } from './utils/firestoreService';
+import { buildSeedListings } from './data/seedData';
 import { Header } from './components/Header';
 import { BrowseView } from './components/BrowseView';
 import { DonateView } from './components/DonateView';
@@ -39,8 +40,8 @@ export default function App() {
   const [authReady, setAuthReady] = useState(false);
   const [user, setUser] = useState<User | null>(null);
 
-  const [listings, setListings] = useState<MedicineListing[]>([]);
-  const [listingsLoading, setListingsLoading] = useState(true);
+  const [listings, setListings] = useState<MedicineListing[]>(() => buildSeedListings());
+  const [listingsLoading, setListingsLoading] = useState(false);
   const [requests, setRequests] = useState<DonationRequest[]>([]);
   const [selectedListingId, setSelectedListingId] = useState<string | null>(null);
   const [isSeeding, setIsSeeding] = useState(false);
@@ -55,15 +56,16 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    setListingsLoading(true);
     const unsub = subscribeListings(
       (items) => {
-        setListings(items);
+        if (items.length > 0) {
+          setListings(items);
+        }
         setListingsLoading(false);
       },
       (msg) => {
         setListingsLoading(false);
-        setNotice(`Could not load listings: ${msg}`);
+        console.warn('Firestore sync note:', msg);
       }
     );
     return unsub;
