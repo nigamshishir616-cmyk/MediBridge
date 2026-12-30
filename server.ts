@@ -888,8 +888,8 @@ if (!isProd) {
         '/* HMR WebSocket disabled in proxy dev mode */'
       );
       patched = patched.replace(
-        /registerDevSW\([^)]*\)/g,
-        '/* registerDevSW disabled */'
+        /else throw new SendBeforeConnectError\([^)]*\);/g,
+        'else return;'
       );
       res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
       res.setHeader('Cache-Control', 'no-cache');
@@ -898,6 +898,13 @@ if (!isProd) {
       next(err);
     }
   });
+
+  // Stub out dev PWA virtual modules so no HMR dev messages are triggered
+  app.get('/@vite-plugin-pwa/*', (_req, res) => {
+    res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+    res.send('export default function() {}; export function registerSW() { return async () => {}; };');
+  });
+
   app.use(vite.middlewares);
 } else {
   const distPath = path.resolve(__dirname, 'dist');
