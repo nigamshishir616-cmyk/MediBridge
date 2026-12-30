@@ -2,8 +2,6 @@
 
 A community medicine donation exchange for **unused, factory-sealed bulk-purchased medicines** with **6+ months of remaining validity**. Built as an installable Progressive Web App (PWA) with universal-format OCR box & prescription scanning, First Expire First Out (FEFO) priority dispensing, automated anomaly flagging, and real-time Firebase persistence.
 
-> **Important clinical notice:** MediBridge is a coordination and demonstration platform. All donated medicines and prescription matches should be physically inspected and verified by a licensed pharmacist or clinician before dispensing. Organizations listed in the **Partners** tab are fictional demo placeholders.
-
 ---
 
 ## Features
