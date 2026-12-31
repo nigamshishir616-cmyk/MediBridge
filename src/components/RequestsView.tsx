@@ -4,7 +4,9 @@ import {
   Check,
   ClipboardList,
   Clock,
+  Copy,
   Loader2,
+  MapPin,
   Pause,
   Play,
   ShieldCheck,
@@ -13,6 +15,7 @@ import {
 } from 'lucide-react';
 import type { DonationRequest, MedicineListing } from '../types';
 import { computeFefoRanks, detectListingAnomalies, detectRequestAnomalies } from '../utils/anomaly';
+import { postJson } from '../utils/apiClient';
 import { evaluateExpiry, formatExpiryDisplay, formatFullDate } from '../utils/validity';
 
 interface RequestsViewProps {
@@ -59,6 +62,7 @@ export const RequestsView: React.FC<RequestsViewProps> = ({
   const [auditingKey, setAuditingKey] = useState<string | null>(null);
   const [auditResults, setAuditResults] = useState<Record<string, AuditOutput>>({});
   const [auditError, setAuditError] = useState('');
+  const [copiedCodeId, setCopiedCodeId] = useState<string | null>(null);
 
   const fefoRanks = useMemo(() => computeFefoRanks(listings), [listings]);
 
@@ -139,16 +143,12 @@ export const RequestsView: React.FC<RequestsViewProps> = ({
     setAuditError('');
     setAuditingKey(key);
     try {
-      const res = await fetch('/api/ai/audit-anomaly', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ itemType, record, existingFlags }),
+      const data = await postJson<AuditOutput>('/api/audit-anomaly', {
+        itemType,
+        record,
+        existingFlags,
       });
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || 'Could not complete AI audit.');
-      }
-      setAuditResults((prev) => ({ ...prev, [key]: data as AuditOutput }));
+      setAuditResults((prev) => ({ ...prev, [key]: data }));
     } catch (err) {
       setAuditError(err instanceof Error ? err.message : 'Unable to run anomaly audit.');
     } finally {
@@ -173,7 +173,7 @@ export const RequestsView: React.FC<RequestsViewProps> = ({
               onClick={onSignIn}
               className="px-5 py-2.5 text-sm font-medium text-white bg-[#0F5C4D] hover:bg-[#0B463B] rounded-md transition-colors cursor-pointer"
             >
-              Sign In with Google
+              Sign in with Google
             </button>
           </div>
         </div>
@@ -525,6 +525,58 @@ export const RequestsView: React.FC<RequestsViewProps> = ({
                       <p className="text-xs font-medium text-[#991B1B]">
                         Anomaly alerts: {report.flags.join(' · ')}
                       </p>
+                    )}
+
+                    {(req.handoffMethod ||
+                      req.preferredPickupDate ||
+                      req.preferredPickupSlot ||
+                      req.pickupLocationNote ||
+                      req.pickupCode) && (
+                      <div className="mt-1 inline-flex flex-wrap items-center gap-x-3 gap-y-1.5 px-3 py-2 bg-[#F7F8F9] border border-[#E0E6EA] rounded-md text-xs text-[#465764]">
+                        <span className="inline-flex items-center gap-1.5 font-medium text-[#0F1B24]">
+                          <MapPin className="w-3.5 h-3.5 text-[#0F5C4D] shrink-0" />
+                          {req.handoffMethod || 'Hospital Pickup'}
+                        </span>
+                        {req.preferredPickupDate && (
+                          <span className="font-mono tabular-nums">
+                            {formatFullDate(req.preferredPickupDate)}
+                          </span>
+                        )}
+                        {req.preferredPickupSlot && (
+                          <span>{req.preferredPickupSlot}</span>
+                        )}
+                        {req.pickupLocationNote && (
+                          <span className="text-[#465764]">
+                            Note: {req.pickupLocationNote}
+                          </span>
+                        )}
+                        {req.pickupCode && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              navigator.clipboard?.writeText(req.pickupCode ?? '');
+                              setCopiedCodeId(req.id);
+                              window.setTimeout(() => {
+                                setCopiedCodeId((prev) => (prev === req.id ? null : prev));
+                              }, 1800);
+                            }}
+                            className="inline-flex items-center gap-1 px-2 py-0.5 font-mono font-semibold text-[#0F5C4D] bg-[#E8F2EF] hover:bg-[#D5E8E2] rounded border border-[#0F5C4D]/20 transition-colors cursor-pointer"
+                            title="Copy pickup confirmation code"
+                          >
+                            {copiedCodeId === req.id ? (
+                              <>
+                                <Check className="w-3 h-3" />
+                                Copied
+                              </>
+                            ) : (
+                              <>
+                                <Copy className="w-3 h-3" />
+                                {req.pickupCode}
+                              </>
+                            )}
+                          </button>
+                        )}
+                      </div>
                     )}
 
                     <p className="text-xs text-[#667785]">

@@ -13,6 +13,7 @@ import {
 import type {
   DonorType,
   DosageForm,
+  HandoffMethod,
   MedicineCategory,
   MedicineListing,
   OcrMedicineResult,
@@ -26,6 +27,7 @@ import {
   OCR_ACCEPT_ATTRIBUTE,
 } from '../utils/imageCompress';
 import { detectListingAnomalies } from '../utils/anomaly';
+import { postJson } from '../utils/apiClient';
 import {
   addMonthsIso,
   evaluateExpiry,
@@ -79,6 +81,12 @@ const RECIPIENT_PREFS: RecipientPreference[] = [
   'Anyone in Need',
   'Hospitals & Clinics Only',
   'NGOs & Relief Programs',
+];
+
+const HANDOFF_OPTIONS: HandoffMethod[] = [
+  'Hospital Pickup',
+  'Donor Drop-off',
+  'Community Pharmacy Hub',
 ];
 
 function defaultUnitForForm(form: DosageForm): string {
@@ -135,6 +143,11 @@ export const DonateView: React.FC<DonateViewProps> = ({
   const [manufacturer, setManufacturer] = useState('');
   const [storage, setStorage] = useState<StorageCondition>('Room Temperature (15–25°C)');
   const [city, setCity] = useState('');
+  const [pickupAddress, setPickupAddress] = useState('');
+  const [handoffOptions, setHandoffOptions] = useState<HandoffMethod[]>([
+    'Hospital Pickup',
+    'Donor Drop-off',
+  ]);
   const [pickupWindow, setPickupWindow] = useState('Mon–Fri, 10:00–18:00');
   const [donorName, setDonorName] = useState(defaultDonorName);
   const [donorType, setDonorType] = useState<DonorType>('Individual');
@@ -181,6 +194,8 @@ export const DonateView: React.FC<DonateViewProps> = ({
       manufacturer,
       storage,
       city,
+      pickupAddress: pickupAddress.trim() || undefined,
+      handoffOptions,
       pickupWindow,
       donorName,
       donorType,
@@ -216,6 +231,8 @@ export const DonateView: React.FC<DonateViewProps> = ({
     manufacturer,
     storage,
     city,
+    pickupAddress,
+    handoffOptions,
     pickupWindow,
     donorName,
     donorType,
@@ -249,20 +266,10 @@ export const DonateView: React.FC<DonateViewProps> = ({
       setScanPreview(prepared.previewUrl);
       setScanIsPdf(prepared.isPdf);
 
-      const response = await fetch('/api/ai/scan-medicine', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          imageBase64: prepared.base64,
-          mimeType: prepared.mimeType,
-        }),
+      const result = await postJson<OcrMedicineResult>('/api/ocr-medicine', {
+        base64: prepared.base64,
+        mimeType: prepared.mimeType,
       });
-      const data = await response.json();
-      if (!response.ok) {
-        throw new Error(data.error || 'Failed to scan medicine packaging.');
-      }
-
-      const result = data as OcrMedicineResult;
       setOcrResult(result);
       if (result.normalizedPreviewUrl) {
         setScanPreview(result.normalizedPreviewUrl);
@@ -325,7 +332,7 @@ export const DonateView: React.FC<DonateViewProps> = ({
     setFormError('');
 
     if (!isSignedIn) {
-      setFormError('Sign in with Google before publishing a medicine donation listing.');
+      setFormError('Enable your local profile before publishing a medicine donation listing.');
       return;
     }
     if (!validity.eligible) {
@@ -376,6 +383,8 @@ export const DonateView: React.FC<DonateViewProps> = ({
       manufacturer: manufacturer.trim() || 'Not specified',
       storage,
       city: city.trim(),
+      pickupAddress: pickupAddress.trim() || undefined,
+      handoffOptions,
       pickupWindow: pickupWindow.trim() || 'By appointment',
       donorName: donorName.trim(),
       donorType,
@@ -401,7 +410,7 @@ export const DonateView: React.FC<DonateViewProps> = ({
     try {
       await onCreateListing(newListing);
     } catch (err) {
-      setFormError(err instanceof Error ? err.message : 'Unable to save listing to Firestore.');
+      setFormError(err instanceof Error ? err.message : 'Unable to save listing locally.');
     } finally {
       setSubmitting(false);
     }
@@ -416,7 +425,7 @@ export const DonateView: React.FC<DonateViewProps> = ({
             Sign in to list unused medicine
           </h1>
           <p className="text-sm sm:text-base text-[#465764] leading-relaxed max-w-md mx-auto">
-            A verified Google account is required to run OCR scans, publish donation lots, track hospital requests, and confirm handoffs securely.
+            Enable your free local profile to run on-device OCR scans, save donation lots in this browser, track requests, and manage handoffs with zero account cost.
           </p>
           <div className="pt-2 flex items-center justify-center gap-4">
             <button
@@ -424,7 +433,7 @@ export const DonateView: React.FC<DonateViewProps> = ({
               onClick={onSignIn}
               className="px-5 py-2.5 text-sm font-medium text-white bg-[#0F5C4D] hover:bg-[#0B463B] rounded-md transition-colors cursor-pointer"
             >
-              Sign In with Google
+              Continue with Local Profile
             </button>
             <button
               type="button"
@@ -1177,6 +1186,66 @@ export const DonateView: React.FC<DonateViewProps> = ({
                 onChange={(e) => setPickupWindow(e.target.value)}
                 className="w-full px-3 py-2 text-sm bg-white border border-[#C9D3D9] rounded-md focus:outline-none focus:ring-2 focus:ring-[#0F5C4D]"
               />
+            </div>
+
+            <div className="space-y-3 pt-1">
+              <div>
+                <p className="block text-xs font-medium text-[#0F1B24] mb-1.5">
+                  Physical handoff options
+                </p>
+                <div className="flex flex-wrap gap-2">
+                  {HANDOFF_OPTIONS.map((option) => {
+                    const selected = handoffOptions.includes(option);
+                    return (
+                      <button
+                        key={option}
+                        type="button"
+                        onClick={() => {
+                          setHandoffOptions((prev) => {
+                            if (prev.includes(option)) {
+                              return prev.length > 1
+                                ? prev.filter((item) => item !== option)
+                                : prev;
+                            }
+                            return [...prev, option];
+                          });
+                        }}
+                        aria-pressed={selected}
+                        className={`px-3 py-1.5 text-xs font-medium rounded-md border transition-colors cursor-pointer ${
+                          selected
+                            ? 'bg-[#E8F2EF] border-[#0F5C4D] text-[#0F5C4D]'
+                            : 'bg-white border-[#C9D3D9] text-[#465764] hover:border-[#0F5C4D]/60'
+                        }`}
+                      >
+                        {option}
+                      </button>
+                    );
+                  })}
+                </div>
+                <p className="mt-1 text-[11px] text-[#667785]">
+                  Select at least one way hospitals, clinics, or recipients can collect this medicine in person.
+                </p>
+              </div>
+
+              <div>
+                <label
+                  htmlFor="donate-pickup-address"
+                  className="block text-xs font-medium text-[#0F1B24] mb-1.5"
+                >
+                  Pickup point / landmark (optional)
+                </label>
+                <input
+                  id="donate-pickup-address"
+                  type="text"
+                  value={pickupAddress}
+                  onChange={(e) => setPickupAddress(e.target.value)}
+                  placeholder="e.g., Main entrance lobby, City Central Library, or partner pharmacy desk"
+                  className="w-full px-3 py-2 text-sm bg-white border border-[#C9D3D9] rounded-md focus:outline-none focus:ring-2 focus:ring-[#0F5C4D]"
+                />
+                <p className="mt-1 text-[11px] text-[#667785]">
+                  Avoid sharing private home street addresses publicly; coordinate exact details after approval.
+                </p>
+              </div>
             </div>
 
             <div>

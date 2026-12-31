@@ -2,33 +2,27 @@
   "entities": {
     "MedicineListing": {
       "title": "MedicineListing",
-      "description": "Publicly browsable record of unused, factory-sealed bulk-purchased medicine available for donation with at least 6 months of remaining shelf life. Contains no private email or phone PII.",
+      "description": "Public catalog entry for unopened, sealed, bulk-purchased medicine with at least 6 months remaining shelf life and physical pickup options.",
       "type": "object",
       "properties": {
-        "donorUid": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$",
-          "description": "Authenticated UID of the donor who created the listing."
-        },
         "name": {
           "type": "string",
           "minLength": 2,
-          "maxLength": 120,
-          "description": "Brand or medicine display name."
+          "maxLength": 140
         },
         "genericName": {
           "type": "string",
           "minLength": 2,
-          "maxLength": 160,
-          "description": "Active ingredient or generic pharmaceutical name."
+          "maxLength": 160
+        },
+        "salts": {
+          "type": "string",
+          "maxLength": 260
         },
         "strength": {
           "type": "string",
           "minLength": 1,
-          "maxLength": 60,
-          "description": "Dosage strength per unit."
+          "maxLength": 60
         },
         "form": {
           "type": "string",
@@ -40,8 +34,7 @@
             "Injection Vial",
             "Saline Bag",
             "Test Strips Box"
-          ],
-          "description": "Dosage form."
+          ]
         },
         "category": {
           "type": "string",
@@ -53,53 +46,41 @@
             "Diabetes",
             "IV & Hydration",
             "Vitamins & Recovery"
-          ],
-          "description": "Therapeutic category."
+          ]
         },
         "originalIllness": {
           "type": "string",
-          "minLength": 3,
-          "maxLength": 200,
-          "description": "Reason or illness for the original bulk purchase."
+          "minLength": 2,
+          "maxLength": 200
         },
         "quantityPurchased": {
-          "type": "integer",
-          "description": "Original bulk quantity purchased (1 to 100000)."
+          "type": "integer"
         },
         "quantityAvailable": {
-          "type": "integer",
-          "description": "Remaining sealed quantity available to donate (0 to quantityPurchased)."
+          "type": "integer"
         },
         "unitLabel": {
           "type": "string",
           "minLength": 1,
-          "maxLength": 30,
-          "description": "Unit descriptor such as tablets, bottles, inhalers, boxes."
+          "maxLength": 30
         },
         "expiryDate": {
           "type": "string",
-          "minLength": 10,
-          "maxLength": 10,
-          "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
-          "description": "Printed expiration date in YYYY-MM-DD format."
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+          "maxLength": 10
         },
         "expiryTimestamp": {
           "type": "string",
-          "format": "date-time",
-          "description": "Firestore Timestamp corresponding to expiryDate, verified >= 180 days from creation."
+          "format": "date-time"
         },
         "lotNumber": {
           "type": "string",
           "minLength": 2,
-          "maxLength": 40,
-          "pattern": "^[A-Za-z0-9_\\-]+$",
-          "description": "Manufacturer batch or lot number."
+          "maxLength": 60
         },
         "manufacturer": {
           "type": "string",
-          "minLength": 1,
-          "maxLength": 120,
-          "description": "Manufacturer name."
+          "maxLength": 120
         },
         "storage": {
           "type": "string",
@@ -107,26 +88,29 @@
             "Room Temperature (15–25°C)",
             "Cool & Dry (<25°C)",
             "Refrigerated (2–8°C)"
-          ],
-          "description": "Required storage condition."
+          ]
         },
         "city": {
           "type": "string",
           "minLength": 2,
-          "maxLength": 100,
-          "description": "General pickup city or area (no private street address)."
+          "maxLength": 100
         },
         "pickupWindow": {
           "type": "string",
-          "minLength": 2,
-          "maxLength": 100,
-          "description": "General pickup hours."
+          "maxLength": 120
+        },
+        "pickupAddress": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "handoffOptions": {
+          "type": "array",
+          "description": "Allowed physical handoff methods (max 3)"
         },
         "donorName": {
           "type": "string",
           "minLength": 2,
-          "maxLength": 100,
-          "description": "Public donor display label, household, or clinic name."
+          "maxLength": 100
         },
         "donorType": {
           "type": "string",
@@ -135,8 +119,12 @@
             "Family Household",
             "Community Clinic",
             "Pharmacy Surplus"
-          ],
-          "description": "Classification of the donor."
+          ]
+        },
+        "donorUid": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "maxLength": 128
         },
         "preferredRecipient": {
           "type": "string",
@@ -144,80 +132,56 @@
             "Anyone in Need",
             "Hospitals & Clinics Only",
             "NGOs & Relief Programs"
-          ],
-          "description": "Donor preference for recipient eligibility."
+          ]
         },
         "prescriptionRequired": {
-          "type": "boolean",
-          "description": "Whether pharmacist or prescription verification is required."
+          "type": "boolean"
         },
         "sealedConfirmed": {
-          "type": "boolean",
-          "description": "Attestation that units are factory-sealed."
+          "type": "boolean"
         },
         "storageConfirmed": {
-          "type": "boolean",
-          "description": "Attestation that storage conditions were maintained."
+          "type": "boolean"
         },
         "labelLegibleConfirmed": {
-          "type": "boolean",
-          "description": "Attestation that label, lot, and expiry date are legible."
+          "type": "boolean"
         },
         "notes": {
           "type": "string",
-          "maxLength": 1000,
-          "description": "Additional packaging or handoff notes."
+          "maxLength": 1000
         },
         "imageUrl": {
           "type": "string",
-          "maxLength": 300,
-          "description": "Optional relative studio image asset path."
-        },
-        "salts": {
-          "type": "string",
-          "maxLength": 260,
-          "description": "Optional active salts or chemical compounds extracted via OCR."
+          "maxLength": 400
         },
         "ocrScanned": {
-          "type": "boolean",
-          "description": "Whether the listing fields were scanned with the AI OCR agent."
+          "type": "boolean"
         },
         "ocrExtractedExpiry": {
           "type": "string",
-          "maxLength": 10,
-          "description": "Original expiry date captured by OCR to detect manual tampering."
+          "maxLength": 20
         },
         "anomalyLevel": {
           "type": "string",
-          "enum": ["clean", "watch", "flagged"],
-          "description": "Automated anomaly risk level."
+          "enum": ["clean", "watch", "flagged"]
         },
         "anomalyFlags": {
-          "type": "array",
-          "description": "Bounded list (max 8) of detected anomaly or abuse signals."
+          "type": "array"
         },
         "status": {
           "type": "string",
-          "enum": [
-            "Available",
-            "Paused",
-            "Fully Allocated"
-          ],
-          "description": "Listing lifecycle status."
+          "enum": ["Available", "Paused", "Fully Allocated"]
         },
         "createdAt": {
           "type": "string",
-          "format": "date-time",
-          "description": "Server timestamp when listing was created."
+          "format": "date-time"
         },
         "updatedAt": {
           "type": "string",
-          "format": "date-time",
-          "description": "Server timestamp when listing was last modified."
+          "format": "date-time"
         }
       },
       "required": [
-        "donorUid",
         "name",
         "genericName",
         "strength",
@@ -236,6 +200,7 @@
         "pickupWindow",
         "donorName",
         "donorType",
+        "donorUid",
         "preferredRecipient",
         "prescriptionRequired",
         "sealedConfirmed",
@@ -249,57 +214,46 @@
     },
     "DonationRequest": {
       "title": "DonationRequest",
-      "description": "Private allocation request linking a hospital, clinic, NGO, or individual to an unused portion of a MedicineListing. Contains recipient contact PII and is readable only by the requester and the listing donor.",
+      "description": "Private allocation request linking a hospital, clinic, NGO, or patient to a medicine listing with physical pickup scheduling and confirmation code.",
       "type": "object",
       "properties": {
         "listingId": {
           "type": "string",
-          "minLength": 1,
-          "maxLength": 128,
           "pattern": "^[a-zA-Z0-9_\\-]+$",
-          "description": "Referenced MedicineListing document ID."
+          "maxLength": 128
         },
         "donorUid": {
           "type": "string",
-          "minLength": 1,
-          "maxLength": 128,
           "pattern": "^[a-zA-Z0-9_\\-]+$",
-          "description": "UID of the listing donor (verified against parent listing on create)."
+          "maxLength": 128
         },
         "requesterUid": {
           "type": "string",
-          "minLength": 1,
-          "maxLength": 128,
           "pattern": "^[a-zA-Z0-9_\\-]+$",
-          "description": "UID of the authenticated user submitting the request."
+          "maxLength": 128
         },
         "listingName": {
           "type": "string",
           "minLength": 2,
-          "maxLength": 120,
-          "description": "Snapshot of medicine name."
+          "maxLength": 140
         },
         "listingStrength": {
           "type": "string",
           "minLength": 1,
-          "maxLength": 60,
-          "description": "Snapshot of medicine strength."
+          "maxLength": 60
         },
         "unitLabel": {
           "type": "string",
           "minLength": 1,
-          "maxLength": 30,
-          "description": "Unit descriptor matching listing."
+          "maxLength": 30
         },
         "quantityRequested": {
-          "type": "integer",
-          "description": "Number of units requested (1 to listing quantityAvailable)."
+          "type": "integer"
         },
         "recipientName": {
           "type": "string",
           "minLength": 2,
-          "maxLength": 120,
-          "description": "Individual, hospital, clinic, or NGO name."
+          "maxLength": 120
         },
         "recipientType": {
           "type": "string",
@@ -308,73 +262,84 @@
             "Community Clinic",
             "Health NGO",
             "Individual in Need"
-          ],
-          "description": "Type of recipient."
+          ]
         },
         "organizationId": {
           "type": "string",
-          "maxLength": 60,
-          "description": "Optional hospital/clinic license or registration identifier."
+          "maxLength": 80
         },
         "contactInfo": {
           "type": "string",
           "minLength": 4,
-          "maxLength": 160,
-          "description": "Private email or phone number for handoff coordination (PII)."
+          "maxLength": 160
         },
         "urgency": {
           "type": "string",
-          "enum": [
-            "Routine",
-            "Urgent",
-            "Critical"
-          ],
-          "description": "Urgency level of the need."
+          "enum": ["Routine", "Urgent", "Critical"]
         },
         "reason": {
           "type": "string",
           "minLength": 5,
-          "maxLength": 1000,
-          "description": "Medical need explanation and dispensing plan."
+          "maxLength": 1000
+        },
+        "handoffMethod": {
+          "type": "string",
+          "enum": [
+            "Hospital Pickup",
+            "Donor Drop-off",
+            "Community Pharmacy Hub"
+          ]
+        },
+        "preferredPickupDate": {
+          "type": "string",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+          "maxLength": 10
+        },
+        "preferredPickupSlot": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "pickupLocationNote": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "pickupCode": {
+          "type": "string",
+          "pattern": "^MB-[A-Z0-9]{4}$",
+          "maxLength": 10
         },
         "rxVerificationStatus": {
           "type": "string",
-          "enum": ["Verified", "Needs Review", "Flagged", "Not Required", "Not Provided"],
-          "description": "AI OCR prescription verification outcome."
+          "enum": [
+            "Verified",
+            "Needs Review",
+            "Flagged",
+            "Not Required",
+            "Not Provided"
+          ]
         },
         "rxSummary": {
           "type": "string",
-          "maxLength": 500,
-          "description": "Summary of prescription OCR verification findings."
+          "maxLength": 500
         },
         "anomalyLevel": {
           "type": "string",
-          "enum": ["clean", "watch", "flagged"],
-          "description": "Automated anomaly risk level."
+          "enum": ["clean", "watch", "flagged"]
         },
         "anomalyFlags": {
-          "type": "array",
-          "description": "Bounded list (max 8) of detected anomaly or abuse signals."
+          "type": "array"
         },
         "status": {
           "type": "string",
-          "enum": [
-            "Pending Review",
-            "Approved",
-            "Handed Off",
-            "Declined"
-          ],
-          "description": "Allocation request lifecycle status."
+          "enum": ["Pending Review", "Approved", "Handed Off", "Declined"]
         },
         "createdAt": {
           "type": "string",
-          "format": "date-time",
-          "description": "Server timestamp when request was created."
+          "format": "date-time"
         },
         "updatedAt": {
           "type": "string",
-          "format": "date-time",
-          "description": "Server timestamp when request was last modified."
+          "format": "date-time"
         }
       },
       "required": [
@@ -402,13 +367,13 @@
       "schema": {
         "$ref": "#/entities/MedicineListing"
       },
-      "description": "Publicly readable catalog of valid, sealed unused bulk medicine donation lots (no private PII)."
+      "description": "Public catalog of unopened medicine lots with 6+ months shelf life and physical handoff options (zero PII)."
     },
     "/donationRequests/{requestId}": {
       "schema": {
         "$ref": "#/entities/DonationRequest"
       },
-      "description": "Private allocation requests containing recipient contact PII, scoped strictly to requesterUid and donorUid."
+      "description": "Private requests containing recipient contact info and pickup coordination details; readable only by donorUid or requesterUid."
     }
   }
 }

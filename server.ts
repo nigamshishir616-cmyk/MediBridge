@@ -1,52 +1,62 @@
 import 'dotenv/config';
-import express, { type Request, type Response } from 'express';
-import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
-import fs from 'node:fs/promises';
-import os from 'node:os';
-import crypto from 'node:crypto';
+import express, { type NextFunction, type Request, type Response } from 'express';
+import crypto from 'crypto';
+import { execFile } from 'child_process';
+import fs from 'fs';
+import os from 'os';
 import path from 'path';
+import { promisify } from 'util';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI } from '@google/genai';
 
 const execFileAsync = promisify(execFile);
-
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-function resolvePort(): number {
-  const portArgIndex = process.argv.indexOf('--port');
-  if (portArgIndex !== -1 && process.argv[portArgIndex + 1]) {
-    const val = Number(process.argv[portArgIndex + 1]);
-    if (!Number.isNaN(val) && val > 0) return val;
-  }
-  if (process.env.NODE_ENV === 'production') {
-    return Number(process.env.PORT) || 8080;
-  }
-  return 3000;
-}
-
-const PORT = resolvePort();
-const app = express();
-
-// 28 MB JSON limit accommodates up to 20 MB raw photo/PDF base64 payloads.
-app.use(express.json({ limit: '28mb' }));
-
+const PORT = Number(process.env.PORT || 3000);
+// Fast, exact, free-tier multimodal model (~3-5s latency vs 50-140s on gemini-helium)
+const GEMINI_MODEL = 'gemini-3.5-flash-lite';
 const MAX_UPLOAD_BYTES = 20 * 1024 * 1024;
-const DIRECT_SEND_MAX_BYTES = 7 * 1024 * 1024;
+const GEMINI_NATIVE_MIMES = new Set(['image/jpeg', 'image/png', 'image/webp', 'application/pdf']);
 
-class HttpError extends Error {
-  statusCode: number;
-  constructor(statusCode: number, message: string) {
-    super(message);
-    this.statusCode = statusCode;
-  }
-}
+const VALID_FORMS = [
+  'Tablets',
+  'Capsules',
+  'Liquid Bottle',
+  'Inhaler',
+  'Injection Vial',
+  'Saline Bag',
+  'Test Strips Box',
+] as const;
 
-function getGeminiClient(): GoogleGenAI {
+const VALID_CATEGORIES = [
+  'Antibiotics',
+  'Chronic Care',
+  'Pain & Fever',
+  'Respiratory',
+  'Diabetes',
+  'IV & Hydration',
+  'Vitamins & Recovery',
+] as const;
+
+const VALID_STORAGE = [
+  'Room Temperature (15–25°C)',
+  'Cool & Dry (<25°C)',
+  'Refrigerated (2–8°C)',
+] as const;
+
+const VALID_CONFIDENCE = ['high', 'medium', 'low'] as const;
+const VALID_RX_VERDICTS = [
+  'Match Verified',
+  'Needs Pharmacist Review',
+  'Rejected / Mismatch',
+] as const;
+const VALID_RISK_LEVELS = ['low', 'moderate', 'high'] as const;
+
+function getAiClient(): GoogleGenAI {
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey) {
-    throw new Error('GEMINI_API_KEY is not configured in server secrets.');
+    throw new Error('GEMINI_API_KEY is not configured in the server environment.');
   }
   return new GoogleGenAI({
     apiKey,
@@ -54,316 +64,200 @@ function getGeminiClient(): GoogleGenAI {
   });
 }
 
-function cleanBase64(raw: string): string {
-  const commaIdx = raw.indexOf(',');
-  return (commaIdx !== -1 ? raw.slice(commaIdx + 1) : raw).replace(/\s+/g, '');
+function extractInteractionText(interaction: {
+  output_text?: string;
+  steps?: unknown[];
+}): string {
+  if (typeof interaction.output_text === 'string' && interaction.output_text.trim().length > 0) {
+    return interaction.output_text.trim();
+  }
+  if (Array.isArray(interaction.steps)) {
+    const parts: string[] = [];
+    for (const step of interaction.steps) {
+      if (!step || typeof step !== 'object') continue;
+      const s = step as { type?: string; content?: unknown; text?: unknown };
+      if (s.type === 'model_output') {
+        if (typeof s.text === 'string') {
+          parts.push(s.text);
+        } else if (Array.isArray(s.content)) {
+          for (const block of s.content) {
+            if (
+              block &&
+              typeof block === 'object' &&
+              (block as { type?: string }).type === 'text' &&
+              typeof (block as { text?: unknown }).text === 'string'
+            ) {
+              parts.push((block as { text: string }).text);
+            }
+          }
+        }
+      }
+    }
+    return parts.join('').trim();
+  }
+  return '';
 }
 
-function normalizeDeclaredMime(mime: unknown): string {
-  if (typeof mime !== 'string') return '';
-  const m = mime.toLowerCase().trim().split(';')[0].trim();
-  if (m === 'image/jpg' || m === 'image/pjpeg') return 'image/jpeg';
-  if (m === 'image/tif') return 'image/tiff';
-  if (m === 'image/x-ms-bmp') return 'image/bmp';
-  return m;
+function parseJsonResponse<T>(rawText: string, fallbackMsg: string): T {
+  const trimmed = rawText.trim();
+  if (!trimmed) {
+    throw new Error(fallbackMsg);
+  }
+  const stripped = trimmed
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+
+  try {
+    return JSON.parse(stripped) as T;
+  } catch {
+    const firstBrace = stripped.indexOf('{');
+    const lastBrace = stripped.lastIndexOf('}');
+    if (firstBrace !== -1 && lastBrace > firstBrace) {
+      return JSON.parse(stripped.slice(firstBrace, lastBrace + 1)) as T;
+    }
+    throw new Error(fallbackMsg);
+  }
 }
 
-function sniffMimeType(buf: Buffer, fallbackMime: string): string {
-  if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
-    return 'image/jpeg';
+function toStringArray(val: unknown): string[] {
+  if (!Array.isArray(val)) return [];
+  return val
+    .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+    .map((v) => v.trim());
+}
+
+function oneOf<T extends string>(val: unknown, allowed: readonly T[], fallback: T): T {
+  return typeof val === 'string' && (allowed as readonly string[]).includes(val)
+    ? (val as T)
+    : fallback;
+}
+
+function normalizeExpiryIso(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  const clean = raw.trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(clean)) return clean;
+  const ym = clean.match(/^(\d{4})[-/](\d{1,2})$/);
+  if (ym) {
+    const y = Number(ym[1]);
+    const m = Number(ym[2]);
+    if (m >= 1 && m <= 12) {
+      const lastDay = new Date(y, m, 0).getDate();
+      return `${y}-${String(m).padStart(2, '0')}-${String(lastDay).padStart(2, '0')}`;
+    }
   }
-  if (
-    buf.length >= 8 &&
-    buf[0] === 0x89 &&
-    buf[1] === 0x50 &&
-    buf[2] === 0x4e &&
-    buf[3] === 0x47 &&
-    buf[4] === 0x0d &&
-    buf[5] === 0x0a &&
-    buf[6] === 0x1a &&
-    buf[7] === 0x0a
-  ) {
-    return 'image/png';
-  }
-  if (
-    buf.length >= 4 &&
-    buf[0] === 0x47 &&
-    buf[1] === 0x49 &&
-    buf[2] === 0x46 &&
-    buf[3] === 0x38
-  ) {
-    return 'image/gif';
-  }
-  if (
-    buf.length >= 12 &&
-    buf.toString('ascii', 0, 4) === 'RIFF' &&
-    buf.toString('ascii', 8, 12) === 'WEBP'
-  ) {
-    return 'image/webp';
-  }
-  if (buf.length >= 2 && buf[0] === 0x42 && buf[1] === 0x4d) {
-    return 'image/bmp';
-  }
-  if (
-    buf.length >= 4 &&
-    ((buf[0] === 0x49 && buf[1] === 0x49 && buf[2] === 0x2a && buf[3] === 0x00) ||
-      (buf[0] === 0x4d && buf[1] === 0x4d && buf[2] === 0x00 && buf[3] === 0x2a))
-  ) {
-    return 'image/tiff';
-  }
-  if (buf.length >= 5 && buf.toString('ascii', 0, 5) === '%PDF-') {
-    return 'application/pdf';
-  }
-  if (
-    buf.length >= 4 &&
-    buf[0] === 0x00 &&
-    buf[1] === 0x00 &&
-    buf[2] === 0x01 &&
-    buf[3] === 0x00
-  ) {
-    return 'image/x-icon';
-  }
-  if (buf.length >= 12 && buf.toString('ascii', 4, 8) === 'ftyp') {
-    const brandWindow = buf.toString('ascii', 8, Math.min(buf.length, 48)).toLowerCase();
-    if (brandWindow.includes('avif') || brandWindow.includes('avis')) {
-      return 'image/avif';
+  return '';
+}
+
+function detectMimeFromBuffer(buf: Buffer, declaredMime?: string): string {
+  if (buf.length >= 4) {
+    if (buf.subarray(0, 5).toString('ascii') === '%PDF-') return 'application/pdf';
+    if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return 'image/jpeg';
+    if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return 'image/png';
+    const header6 = buf.subarray(0, 6).toString('ascii');
+    if (header6 === 'GIF87a' || header6 === 'GIF89a') return 'image/gif';
+    if (buf[0] === 0x42 && buf[1] === 0x4d) return 'image/bmp';
+    if (
+      (buf[0] === 0x49 && buf[1] === 0x49 && buf[2] === 0x2a && buf[3] === 0x00) ||
+      (buf[0] === 0x4d && buf[1] === 0x4d && buf[2] === 0x00 && buf[3] === 0x2a)
+    ) {
+      return 'image/tiff';
     }
     if (
-      brandWindow.includes('heic') ||
-      brandWindow.includes('heix') ||
-      brandWindow.includes('hevc') ||
-      brandWindow.includes('hevx') ||
-      brandWindow.includes('heif') ||
-      brandWindow.includes('mif1') ||
-      brandWindow.includes('msf1')
+      buf.length >= 12 &&
+      buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
+      buf.subarray(8, 12).toString('ascii') === 'WEBP'
     ) {
-      return 'image/heic';
+      return 'image/webp';
+    }
+    if (buf.length >= 12 && buf.subarray(4, 8).toString('ascii') === 'ftyp') {
+      const brand = buf.subarray(8, 12).toString('ascii').toLowerCase();
+      if (brand === 'avif' || brand === 'avis') return 'image/avif';
+      if (
+        ['heic', 'heix', 'hevc', 'hevx', 'mif1', 'msf1', 'heim', 'heis', 'hevm', 'hevs'].includes(
+          brand
+        )
+      ) {
+        return 'image/heic';
+      }
     }
   }
-  const headText = buf.subarray(0, Math.min(buf.length, 512)).toString('utf8').trim().toLowerCase();
-  if (headText.startsWith('<svg') || (headText.startsWith('<?xml') && headText.includes('<svg'))) {
-    return 'image/svg+xml';
+  const cleanDeclared = typeof declaredMime === 'string' ? declaredMime.toLowerCase().trim() : '';
+  if (cleanDeclared === 'image/jpg' || cleanDeclared === 'image/pjpeg') return 'image/jpeg';
+  if (cleanDeclared === 'image/haik') return 'image/heic';
+  if (cleanDeclared.startsWith('image/') || cleanDeclared === 'application/pdf') {
+    return cleanDeclared;
   }
-  return fallbackMime;
+  return 'application/octet-stream';
 }
 
-function extForMime(mime: string): string {
+function extensionForMime(mime: string): string {
   switch (mime) {
-    case 'image/jpeg':
-      return 'jpg';
-    case 'image/png':
-      return 'png';
-    case 'image/webp':
-      return 'webp';
-    case 'image/gif':
-      return 'gif';
-    case 'image/bmp':
-      return 'bmp';
-    case 'image/tiff':
-      return 'tiff';
-    case 'image/avif':
-      return 'avif';
     case 'image/heic':
-      return 'heic';
     case 'image/heif':
-      return 'heif';
+      return '.heic';
+    case 'image/avif':
+      return '.avif';
+    case 'image/tiff':
+      return '.tiff';
+    case 'image/bmp':
+      return '.bmp';
+    case 'image/gif':
+      return '.gif';
+    case 'image/svg+xml':
+      return '.svg';
     case 'image/x-icon':
-      return 'ico';
+      return '.ico';
+    case 'image/webp':
+      return '.webp';
+    case 'image/png':
+      return '.png';
+    case 'image/jpeg':
+      return '.jpg';
     case 'application/pdf':
-      return 'pdf';
+      return '.pdf';
     default:
-      return 'bin';
+      return '.img';
   }
 }
 
-type GeminiMediaBlock =
-  | { type: 'image'; mime_type: string; data: string }
-  | { type: 'document'; mime_type: string; data: string };
-
-interface NormalizedMedia {
-  contentBlock: GeminiMediaBlock;
+async function normalizeMediaForGemini(
+  base64: string,
+  declaredMime?: string
+): Promise<{
+  base64: string;
   mimeType: string;
   normalizedPreviewUrl?: string;
-}
-
-async function safeUnlink(filePath: string): Promise<void> {
-  try {
-    await fs.unlink(filePath);
-  } catch {
-    // ignore cleanup failures
+}> {
+  const cleanB64 = base64.replace(/^data:[^;]+;base64,/, '').trim();
+  const rawBuffer = Buffer.from(cleanB64, 'base64');
+  if (rawBuffer.length === 0) {
+    throw new Error('The uploaded file is empty.');
   }
-}
-
-/**
- * Normalizes any uploaded photo format (JPEG, PNG, WebP, HEIC, HEIF, AVIF, BMP, TIFF, GIF, ICO)
- * or PDF into a crisp, high-resolution, Gemini-compatible input block, plus a browser-renderable
- * preview URL when the source format is not natively displayable in all browsers.
- */
-async function normalizeMediaForGemini(
-  rawBase64: string,
-  declaredMime: unknown
-): Promise<NormalizedMedia> {
-  const cleaned = cleanBase64(rawBase64);
-  if (!cleaned || cleaned.length < 24) {
-    throw new HttpError(400, 'Please upload a valid photo or PDF document.');
+  if (rawBuffer.length > MAX_UPLOAD_BYTES) {
+    throw new Error('File exceeds the 20 MB upload limit.');
   }
 
-  const buf = Buffer.from(cleaned, 'base64');
-  if (buf.length < 16) {
-    throw new HttpError(400, 'The uploaded file appears to be empty or corrupted.');
-  }
-  if (buf.length > MAX_UPLOAD_BYTES) {
-    throw new HttpError(400, 'File exceeds the 20 MB limit. Please upload a smaller photo or PDF.');
-  }
-
-  const fallbackMime = normalizeDeclaredMime(declaredMime);
-  const detectedMime = sniffMimeType(buf, fallbackMime);
-
-  if (detectedMime === 'image/svg+xml') {
-    throw new HttpError(
-      400,
-      'SVG vector files cannot be OCR scanned directly. Please upload a PNG, JPG, WebP, HEIC, TIFF, BMP, GIF, AVIF, or PDF.'
-    );
-  }
-
-  // Handle PDF natively via Gemini document input + best-effort page-1 JPEG preview
-  if (detectedMime === 'application/pdf') {
-    const id = crypto.randomUUID();
-    const inPdf = path.join(os.tmpdir(), `medibridge-${id}.pdf`);
-    const previewJpg = path.join(os.tmpdir(), `medibridge-${id}-preview.jpg`);
-    let normalizedPreviewUrl: string | undefined;
-
-    try {
-      await fs.writeFile(inPdf, buf);
-      await execFileAsync(
-        'convert',
-        [
-          '-density',
-          '150',
-          `${inPdf}[0]`,
-          '-background',
-          'white',
-          '-alpha',
-          'remove',
-          '-alpha',
-          'off',
-          '-resize',
-          '1000x1000>',
-          '-quality',
-          '82',
-          previewJpg,
-        ],
-        { timeout: 12000, maxBuffer: 1024 * 1024 }
-      );
-      const previewBuf = await fs.readFile(previewJpg);
-      if (previewBuf.length > 0) {
-        normalizedPreviewUrl = `data:image/jpeg;base64,${previewBuf.toString('base64')}`;
-      }
-    } catch {
-      // Best-effort preview only; PDF bytes are still sent cleanly to Gemini.
-    } finally {
-      await Promise.allSettled([safeUnlink(inPdf), safeUnlink(previewJpg)]);
-    }
-
+  const detectedMime = detectMimeFromBuffer(rawBuffer, declaredMime);
+  if (GEMINI_NATIVE_MIMES.has(detectedMime)) {
     return {
-      contentBlock: {
-        type: 'document',
-        mime_type: 'application/pdf',
-        data: cleaned,
-      },
-      mimeType: 'application/pdf',
-      normalizedPreviewUrl,
-    };
-  }
-
-  // Reject clearly unsupported non-image formats (e.g. random text/binary payloads)
-  const supportedImageMimes = new Set([
-    'image/jpeg',
-    'image/png',
-    'image/webp',
-    'image/heic',
-    'image/heif',
-    'image/avif',
-    'image/tiff',
-    'image/bmp',
-    'image/gif',
-    'image/x-icon',
-  ]);
-  if (!supportedImageMimes.has(detectedMime)) {
-    throw new HttpError(
-      400,
-      'Unsupported file format. Please upload a JPG, PNG, WebP, HEIC, HEIF, AVIF, BMP, TIFF, GIF photo, or a PDF.'
-    );
-  }
-
-  // Native lossless passthrough for compact JPEG/PNG/WebP (best possible OCR clarity)
-  if (
-    (detectedMime === 'image/jpeg' ||
-      detectedMime === 'image/png' ||
-      detectedMime === 'image/webp') &&
-    buf.length <= DIRECT_SEND_MAX_BYTES
-  ) {
-    return {
-      contentBlock: {
-        type: 'image',
-        mime_type: detectedMime,
-        data: cleaned,
-      },
+      base64: rawBuffer.toString('base64'),
       mimeType: detectedMime,
     };
   }
 
-  // Convert exotic formats (HEIC/HEIF/AVIF/TIFF/BMP/GIF/ICO) or oversized images via ImageMagick
-  const id = crypto.randomUUID();
-  const inPath = path.join(os.tmpdir(), `medibridge-${id}.${extForMime(detectedMime)}`);
-  const outPng = path.join(os.tmpdir(), `medibridge-${id}-ocr.png`);
-  const outJpg = path.join(os.tmpdir(), `medibridge-${id}-ocr.jpg`);
-  const previewJpg = path.join(os.tmpdir(), `medibridge-${id}-preview.jpg`);
+  // Convert HEIC / HAIK / HEIF / AVIF / TIFF / BMP / GIF / ICO / SVG to oriented JPEG via ImageMagick
+  const tmpId = crypto.randomUUID();
+  const tmpDir = os.tmpdir();
+  const inputPath = path.join(tmpDir, `medibridge-in-${tmpId}${extensionForMime(detectedMime)}`);
+  const outputPath = path.join(tmpDir, `medibridge-out-${tmpId}.jpg`);
 
   try {
-    await fs.writeFile(inPath, buf);
-
-    // For oversized JPEG/PNG/WebP, re-encode high-quality oriented JPEG directly
-    if (
-      detectedMime === 'image/jpeg' ||
-      detectedMime === 'image/png' ||
-      detectedMime === 'image/webp'
-    ) {
-      await execFileAsync(
-        'convert',
-        [
-          `${inPath}[0]`,
-          '-auto-orient',
-          '-background',
-          'white',
-          '-alpha',
-          'remove',
-          '-alpha',
-          'off',
-          '-resize',
-          '2600x2600>',
-          '-quality',
-          '94',
-          outJpg,
-        ],
-        { timeout: 15000, maxBuffer: 1024 * 1024 }
-      );
-      const jpgBuf = await fs.readFile(outJpg);
-      return {
-        contentBlock: {
-          type: 'image',
-          mime_type: 'image/jpeg',
-          data: jpgBuf.toString('base64'),
-        },
-        mimeType: 'image/jpeg',
-      };
-    }
-
-    // For HEIC/HEIF/AVIF/TIFF/BMP/GIF/ICO, convert to crisp lossless PNG for OCR
+    await fs.promises.writeFile(inputPath, rawBuffer);
     await execFileAsync(
       'convert',
       [
-        `${inPath}[0]`,
+        `${inputPath}[0]`,
         '-auto-orient',
         '-background',
         'white',
@@ -372,212 +266,109 @@ async function normalizeMediaForGemini(
         '-alpha',
         'off',
         '-resize',
-        '2600x2600>',
-        `PNG24:${outPng}`,
+        '2000x2000>',
+        '-quality',
+        '92',
+        outputPath,
       ],
-      { timeout: 15000, maxBuffer: 1024 * 1024 }
+      { timeout: 15000 }
     );
-
-    let ocrBuf = await fs.readFile(outPng);
-    let ocrMime = 'image/png';
-
-    // If lossless PNG is larger than 7 MB, re-encode to high-quality JPEG so API payload stays lean
-    if (ocrBuf.length > DIRECT_SEND_MAX_BYTES) {
-      await execFileAsync(
-        'convert',
-        [outPng, '-quality', '94', outJpg],
-        { timeout: 15000, maxBuffer: 1024 * 1024 }
-      );
-      ocrBuf = await fs.readFile(outJpg);
-      ocrMime = 'image/jpeg';
-    }
-
-    // Build a compact JPEG preview so browsers can display HEIC/HEIF/TIFF/AVIF/BMP cleanly
-    let normalizedPreviewUrl: string | undefined;
-    try {
-      await execFileAsync(
-        'convert',
-        [
-          `${inPath}[0]`,
-          '-auto-orient',
-          '-background',
-          'white',
-          '-alpha',
-          'remove',
-          '-alpha',
-          'off',
-          '-resize',
-          '1000x1000>',
-          '-quality',
-          '82',
-          previewJpg,
-        ],
-        { timeout: 12000, maxBuffer: 1024 * 1024 }
-      );
-      const prevBuf = await fs.readFile(previewJpg);
-      if (prevBuf.length > 0) {
-        normalizedPreviewUrl = `data:image/jpeg;base64,${prevBuf.toString('base64')}`;
-      }
-    } catch {
-      // Non-fatal; fallback to no preview
-    }
-
+    const outBuffer = await fs.promises.readFile(outputPath);
+    const outBase64 = outBuffer.toString('base64');
     return {
-      contentBlock: {
-        type: 'image',
-        mime_type: ocrMime,
-        data: ocrBuf.toString('base64'),
-      },
-      mimeType: ocrMime,
-      normalizedPreviewUrl,
+      base64: outBase64,
+      mimeType: 'image/jpeg',
+      normalizedPreviewUrl: `data:image/jpeg;base64,${outBase64}`,
     };
   } catch (err) {
-    // Graceful fallback: Gemini natively accepts HEIC/HEIF bytes directly
-    if (detectedMime === 'image/heic' || detectedMime === 'image/heif') {
-      return {
-        contentBlock: {
-          type: 'image',
-          mime_type: detectedMime,
-          data: cleaned,
-        },
-        mimeType: detectedMime,
-      };
-    }
-    console.error('ImageMagick conversion failed:', err);
-    throw new HttpError(
-      400,
-      'Could not decode this image file. Please try re-saving it as JPG, PNG, WebP, or PDF and upload again.'
+    const detail = err instanceof Error ? err.message : 'conversion failed';
+    throw new Error(
+      `Could not convert uploaded ${detectedMime} image for scanning (${detail}). Try saving it as JPG or PNG.`
     );
   } finally {
-    await Promise.allSettled([
-      safeUnlink(inPath),
-      safeUnlink(outPng),
-      safeUnlink(outJpg),
-      safeUnlink(previewJpg),
-    ]);
+    await fs.promises.unlink(inputPath).catch(() => {});
+    await fs.promises.unlink(outputPath).catch(() => {});
   }
 }
 
-function isTransientError(err: unknown): boolean {
-  if (!err || typeof err !== 'object') return false;
-  const status = (err as { status?: number; statusCode?: number }).status ??
-    (err as { status?: number; statusCode?: number }).statusCode;
-  if (status && [429, 500, 502, 503, 504].includes(status)) return true;
-  const msg = err instanceof Error ? err.message : String(err);
-  return /429|500|502|503|504|RESOURCE_EXHAUSTED|UNAVAILABLE|ECONNRESET|ETIMEDOUT|fetch failed|rate limit/i.test(
-    msg
-  );
-}
-
-async function withRetry<T>(fn: () => Promise<T>, attempts = 3): Promise<T> {
-  let lastErr: unknown;
-  for (let i = 0; i < attempts; i++) {
-    try {
-      return await fn();
-    } catch (err) {
-      lastErr = err;
-      if (i === attempts - 1 || !isTransientError(err)) {
-        throw err;
-      }
-      const delayMs = Math.round(600 * Math.pow(2, i) + Math.random() * 250);
-      await new Promise((resolve) => setTimeout(resolve, delayMs));
-    }
-  }
-  throw lastErr;
-}
-
-// Executes an interaction with gemini-3.5-flash and automatically falls back to
-// gemini-3.5-flash-lite if any rate limits or quota boundaries are encountered.
-async function executeWithModelFallback(
-  ai: GoogleGenAI,
-  interactionConfig: Record<string, unknown>
-) {
+async function runWithRetry<T>(fn: () => Promise<T>): Promise<T> {
   try {
-    return await withRetry(() =>
-      ai.interactions.create({
-        ...interactionConfig,
-        model: (interactionConfig.model as string) || 'gemini-3.5-flash',
-      } as any)
-    );
-  } catch (err: unknown) {
+    return await fn();
+  } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    if (/429|RESOURCE_EXHAUSTED|rate limit|quota|limit exceeded/i.test(msg)) {
-      console.warn(
-        'Primary model rate limit encountered. Auto-fallback to gemini-3.5-flash-lite...'
-      );
-      return await withRetry(() =>
-        ai.interactions.create({
-          ...interactionConfig,
-          model: 'gemini-3.5-flash-lite',
-        } as any)
-      );
-    }
-    throw err;
+    const isTransient = /\b(503|504|ECONNRESET|ETIMEDOUT|fetch failed)\b/i.test(msg);
+    if (!isTransient) throw err;
+    await new Promise((resolve) => setTimeout(resolve, 600));
+    return await fn();
   }
 }
 
-function parseJsonResponse<T>(text: string | undefined, fallbackMsg: string): T {
-  if (!text || !text.trim()) {
-    throw new Error(fallbackMsg);
+function classifyErrorStatus(message: string): number {
+  if (message.includes('GEMINI_API_KEY')) return 500;
+  if (/\b(429|RESOURCE_EXHAUSTED)\b/i.test(message)) return 429;
+  if (/\b(403|PERMISSION_DENIED)\b/i.test(message)) return 403;
+  if (
+    message.includes('convert') ||
+    message.includes('upload limit') ||
+    message.includes('empty') ||
+    message.includes('invalid')
+  ) {
+    return 400;
   }
-  const trimmed = text.trim();
-  const unfenced = trimmed
-    .replace(/^```json\s*/i, '')
-    .replace(/^```\s*/i, '')
-    .replace(/```\s*$/, '')
-    .trim();
-  return JSON.parse(unfenced) as T;
+  return 502;
 }
 
-function sendRouteError(res: Response, err: unknown, fallbackMessage: string): void {
-  if (err instanceof HttpError) {
-    res.status(err.statusCode).json({ error: err.message });
-    return;
-  }
-  const msg = err instanceof Error ? err.message : String(err);
-  if (/429|RESOURCE_EXHAUSTED|rate limit|quota/i.test(msg)) {
-    res.status(429).json({
-      error: 'AI rate limit exceeded (429). Please wait 10–20 seconds and try scanning again.',
-    });
-    return;
-  }
-  console.error(fallbackMessage, err);
-  const message = err instanceof Error ? err.message : fallbackMessage;
-  res.status(500).json({ error: message });
-}
+const app = express();
+app.use(express.json({ limit: '28mb' }));
 
-// ---------------------------------------------------------------------------
-// 1. Medicine Packaging OCR Scan Agent
-// ---------------------------------------------------------------------------
-app.post('/api/ai/scan-medicine', async (req: Request, res: Response) => {
+app.get(['/api/health', '/api/status'], (_req, res) => {
+  res.json({ ok: true, model: GEMINI_MODEL });
+});
+
+// Medicine Box / Blister Strip OCR using fast, exact, free-tier gemini-3.5-flash-lite
+app.post(
+  [
+    '/api/ocr-medicine',
+    '/api/ocr/medicine',
+    '/api/ocr',
+    '/api/scan-medicine',
+    '/api/ocr-scan',
+    '/api/ai/scan-medicine',
+    '/api/ai/ocr-medicine',
+    '/api/ai/ocr',
+  ],
+  async (req, res) => {
   try {
-    const { imageBase64, mimeType } = req.body ?? {};
-    if (typeof imageBase64 !== 'string' || imageBase64.length < 24) {
-      res.status(400).json({ error: 'Please upload a valid photo or PDF of the medicine packaging.' });
+    const { base64, imageBase64, image, mimeType } = req.body as {
+      base64?: string;
+      imageBase64?: string;
+      image?: string;
+      mimeType?: string;
+    };
+    const rawData = base64 || imageBase64 || image;
+    if (!rawData || typeof rawData !== 'string' || rawData.length < 32) {
+      res.status(400).json({ error: 'Valid base64 image or PDF data is required.' });
       return;
     }
 
-    const media = await normalizeMediaForGemini(imageBase64, mimeType);
-    const ai = getGeminiClient();
+    const normalized = await normalizeMediaForGemini(rawData, mimeType);
+    const inputBlock =
+      normalized.mimeType === 'application/pdf'
+        ? { type: 'document' as const, mime_type: 'application/pdf' as const, data: normalized.base64 }
+        : { type: 'image' as const, mime_type: normalized.mimeType, data: normalized.base64 };
 
-    const interaction = await executeWithModelFallback(ai, {
-      model: 'gemini-3.5-flash',
-      store: false,
+    const ai = getAiClient();
+    const interaction = await runWithRetry(() =>
+      ai.interactions.create({
+        model: GEMINI_MODEL,
+        store: false,
         system_instruction:
-          'You are MediBridge OCR Agent, a precision clinical pharmaceutical packaging inspector. ' +
-          'Read every printed, embossed, dot-matrix, stamped, foil, curved, or rotated character carefully before returning JSON. ' +
-          'STRICT ACCURACY RULES:\n' +
-          '1. Never guess or hallucinate unreadable characters. Do not confuse 0/O, 1/I/l, 5/S, 8/B, 6/G. If a field is blurry, cut off, glared, or obscured, leave it as "" and list its human-readable name in unreadableFields (e.g. "Expiry date", "Lot number", "Strength").\n' +
-          '2. STRICT MFG vs EXP DISAMBIGUATION: Never mistake MFG / MFD / PKD / PROD / DOM (manufacturing date) for EXP / EXPY / USE BY / USE BEFORE / BEST BEFORE / BB / E: (expiry date). Always copy the exact printed expiry label characters into rawExpiryText.\n' +
-          '3. DATE NORMALIZATION: Convert expiryDate to YYYY-MM-DD. If only month and year are printed (e.g. "08/2028", "AUG 28", "08-2028", "2028.08"), convert to the LAST calendar day of that month (e.g. "2028-08-31"; leap-year February "02/2028" -> "2028-02-29").\n' +
-          '4. Copy the exact printed lot/batch characters (excluding the label prefix like "LOT" or "B.No.") into lotNumber AND copy the verbatim label + value into rawLotText.\n' +
-          '5. Preserve exact active salts/chemical ingredients with their printed strength units (e.g. "Amoxicillin 500 mg", "Clavulanic Acid 125 mg").\n' +
-          '6. Check carefully for controlled substances (opioids, narcotics, benzodiazepines, sedatives, stimulants) and any visual tampering (broken seals, cut blisters, overwritten/altered expiry ink, peeling labels).',
+          'You are an exact pharmacy label OCR assistant. Extract ONLY text clearly visible on the medicine box, blister foil, bottle label, or PDF. Never invent expiry dates or lot numbers. Always read expiry (EXP, USE BY, BEST BEFORE) carefully—never confuse MFG/MFD manufacturing date with expiry. If only MM/YYYY or Month YYYY is printed, convert expiryDate to the last calendar day of that month (YYYY-MM-DD). If a field is unreadable or missing, return an empty string and include its name in unreadableFields.',
         input: [
-          media.contentBlock,
+          inputBlock,
           {
             type: 'text',
-            text: 'Perform an exact character-by-character OCR scan of this medicine packaging. Extract medicineName, genericSalts, strength, dosageForm, category, expiryDate (YYYY-MM-DD), rawExpiryText (verbatim printed expiry string), lotNumber, rawLotText (verbatim printed lot/batch string), manufacturer, storageInstruction, prescriptionRequired, controlledSubstanceRisk, tamperOrDamageSignals, unreadableFields, confidence, and a concise clinical summary.',
+            text: 'Extract exact medicine details as structured JSON. Copy medicineName, genericSalts, strength, lotNumber, rawLotText, rawExpiryText, and manufacturer verbatim from the packaging. Flag controlledSubstanceRisk=true for opioids, benzodiazepines, stimulants, or Schedule II controlled substances. Report any visible broken seals, tears, opened strips, or moisture damage in tamperOrDamageSignals.',
           },
         ],
         response_format: {
@@ -587,73 +378,21 @@ app.post('/api/ai/scan-medicine', async (req: Request, res: Response) => {
             type: 'object',
             properties: {
               medicineName: { type: 'string' },
-              genericSalts: {
-                type: 'array',
-                items: { type: 'string' },
-                description: 'Exact active salts, chemical compounds, or drug names with strengths and units if visible.',
-              },
+              genericSalts: { type: 'array', items: { type: 'string' } },
               strength: { type: 'string' },
-              dosageForm: {
-                type: 'string',
-                enum: [
-                  'Tablets',
-                  'Capsules',
-                  'Liquid Bottle',
-                  'Inhaler',
-                  'Injection Vial',
-                  'Saline Bag',
-                  'Test Strips Box',
-                ],
-              },
-              category: {
-                type: 'string',
-                enum: [
-                  'Antibiotics',
-                  'Chronic Care',
-                  'Pain & Fever',
-                  'Respiratory',
-                  'Diabetes',
-                  'IV & Hydration',
-                  'Vitamins & Recovery',
-                ],
-              },
-              expiryDate: {
-                type: 'string',
-                description: 'Normalized YYYY-MM-DD expiry date, or empty string if not legible.',
-              },
-              rawExpiryText: {
-                type: 'string',
-                description: 'Exact verbatim printed expiry characters seen on the packaging (e.g. "EXP 08/2028").',
-              },
+              dosageForm: { type: 'string', enum: [...VALID_FORMS] },
+              category: { type: 'string', enum: [...VALID_CATEGORIES] },
+              expiryDate: { type: 'string' },
+              rawExpiryText: { type: 'string' },
               lotNumber: { type: 'string' },
-              rawLotText: {
-                type: 'string',
-                description: 'Exact verbatim printed lot/batch characters seen on the packaging (e.g. "B.No. AB4021").',
-              },
+              rawLotText: { type: 'string' },
               manufacturer: { type: 'string' },
-              storageInstruction: {
-                type: 'string',
-                enum: [
-                  'Room Temperature (15–25°C)',
-                  'Cool & Dry (<25°C)',
-                  'Refrigerated (2–8°C)',
-                ],
-              },
+              storageInstruction: { type: 'string', enum: [...VALID_STORAGE] },
               prescriptionRequired: { type: 'boolean' },
               controlledSubstanceRisk: { type: 'boolean' },
-              tamperOrDamageSignals: {
-                type: 'array',
-                items: { type: 'string' },
-              },
-              unreadableFields: {
-                type: 'array',
-                items: { type: 'string' },
-                description: 'Fields that could not be clearly or confidently read from the image.',
-              },
-              confidence: {
-                type: 'string',
-                enum: ['high', 'medium', 'low'],
-              },
+              tamperOrDamageSignals: { type: 'array', items: { type: 'string' } },
+              unreadableFields: { type: 'array', items: { type: 'string' } },
+              confidence: { type: 'string', enum: [...VALID_CONFIDENCE] },
               summary: { type: 'string' },
             },
             required: [
@@ -663,9 +402,7 @@ app.post('/api/ai/scan-medicine', async (req: Request, res: Response) => {
               'dosageForm',
               'category',
               'expiryDate',
-              'rawExpiryText',
               'lotNumber',
-              'rawLotText',
               'manufacturer',
               'storageInstruction',
               'prescriptionRequired',
@@ -677,70 +414,111 @@ app.post('/api/ai/scan-medicine', async (req: Request, res: Response) => {
             ],
           },
         },
-      }
+      })
     );
 
+    const rawText = extractInteractionText(interaction);
     const parsed = parseJsonResponse<Record<string, unknown>>(
-      interaction.output_text,
-      'OCR scan returned an empty response.'
+      rawText,
+      'Could not extract valid medicine details from the image. Try a clearer, well-lit photo.'
     );
-    if (media.normalizedPreviewUrl) {
-      parsed.normalizedPreviewUrl = media.normalizedPreviewUrl;
-    }
-    res.json(parsed);
+
+    const result = {
+      medicineName: typeof parsed.medicineName === 'string' ? parsed.medicineName.trim() : '',
+      genericSalts: toStringArray(parsed.genericSalts),
+      strength: typeof parsed.strength === 'string' ? parsed.strength.trim() : '',
+      dosageForm: oneOf(parsed.dosageForm, VALID_FORMS, 'Tablets'),
+      category: oneOf(parsed.category, VALID_CATEGORIES, 'Pain & Fever'),
+      expiryDate: normalizeExpiryIso(parsed.expiryDate),
+      rawExpiryText: typeof parsed.rawExpiryText === 'string' ? parsed.rawExpiryText.trim() : '',
+      lotNumber:
+        typeof parsed.lotNumber === 'string' ? parsed.lotNumber.trim().toUpperCase() : '',
+      rawLotText: typeof parsed.rawLotText === 'string' ? parsed.rawLotText.trim() : '',
+      manufacturer: typeof parsed.manufacturer === 'string' ? parsed.manufacturer.trim() : '',
+      storageInstruction: oneOf(
+        parsed.storageInstruction,
+        VALID_STORAGE,
+        'Room Temperature (15–25°C)'
+      ),
+      prescriptionRequired: Boolean(parsed.prescriptionRequired),
+      controlledSubstanceRisk: Boolean(parsed.controlledSubstanceRisk),
+      tamperOrDamageSignals: toStringArray(parsed.tamperOrDamageSignals),
+      unreadableFields: toStringArray(parsed.unreadableFields),
+      confidence: oneOf(parsed.confidence, VALID_CONFIDENCE, 'medium'),
+      summary:
+        typeof parsed.summary === 'string' && parsed.summary.trim()
+          ? parsed.summary.trim()
+          : 'Scanned packaging label successfully.',
+      ...(normalized.normalizedPreviewUrl
+        ? { normalizedPreviewUrl: normalized.normalizedPreviewUrl }
+        : {}),
+    };
+
+    res.json(result);
   } catch (err) {
-    sendRouteError(res, err, 'Failed to scan medicine packaging.');
+    const message = err instanceof Error ? err.message : 'Unable to scan medicine packaging.';
+    res.status(classifyErrorStatus(message)).json({ error: message });
   }
 });
 
-// ---------------------------------------------------------------------------
-// 2. AI Prescription OCR Verification
-// ---------------------------------------------------------------------------
-app.post('/api/ai/verify-prescription', async (req: Request, res: Response) => {
+// Prescription Verification using fast, exact, free-tier gemini-3.5-flash-lite
+app.post(
+  [
+    '/api/verify-rx',
+    '/api/verify-prescription',
+    '/api/rx-verify',
+    '/api/ocr-rx',
+    '/api/ai/verify-rx',
+    '/api/ai/verify-prescription',
+  ],
+  async (req, res) => {
   try {
     const {
+      base64,
       imageBase64,
+      image,
       mimeType,
       requestedMedicineName,
       requestedGenericName,
       requestedStrength,
-      requestedQuantity,
-    } = req.body ?? {};
+    } = req.body as {
+      base64?: string;
+      imageBase64?: string;
+      image?: string;
+      mimeType?: string;
+      requestedMedicineName?: string;
+      requestedGenericName?: string;
+      requestedStrength?: string;
+    };
 
-    if (typeof imageBase64 !== 'string' || imageBase64.length < 24) {
-      res.status(400).json({ error: 'Please upload a valid prescription photo or PDF.' });
+    const rawData = base64 || imageBase64 || image;
+    if (!rawData || typeof rawData !== 'string' || rawData.length < 32) {
+      res.status(400).json({ error: 'Valid base64 prescription image or PDF is required.' });
       return;
     }
 
-    const media = await normalizeMediaForGemini(imageBase64, mimeType);
-    const todayIso = new Date().toISOString().slice(0, 10);
-    const ai = getGeminiClient();
+    const normalized = await normalizeMediaForGemini(rawData, mimeType);
+    const inputBlock =
+      normalized.mimeType === 'application/pdf'
+        ? { type: 'document' as const, mime_type: 'application/pdf' as const, data: normalized.base64 }
+        : { type: 'image' as const, mime_type: normalized.mimeType, data: normalized.base64 };
 
-    const interaction = await executeWithModelFallback(ai, {
-      model: 'gemini-3.5-flash',
-      store: false,
+    const ai = getAiClient();
+    const interaction = await runWithRetry(() =>
+      ai.interactions.create({
+        model: GEMINI_MODEL,
+        store: false,
         system_instruction:
-          'You are MediBridge Prescription Verification OCR Agent. Today is ' +
-          todayIso +
-          '. Carefully read both printed and handwritten prescription text character by character (supporting photos, scans, screenshots, rotated images, and PDFs). ' +
-          'STRICT ACCURACY RULES:\n' +
-          '1. Copy the exact verbatim printed/written prescription date text into rawRxDateText and normalize prescriptionDate to YYYY-MM-DD (or "" if unreadable).\n' +
-          '2. Never guess illegible handwritten names, doses, or dates — leave unreadable strings empty and list them in unreadableFields (e.g. "Prescription date", "Prescriber signature", "Medication strength").\n' +
-          '3. Match against the requested medicine by either brand name OR generic/active salt name AND check exact strength/units (e.g. 500 mg vs 250 mg is a mismatch).\n' +
-          '4. Verify recency (within 12 months of ' + todayIso + '), prescriber/clinic header, and signature/stamp.\n' +
-          '5. Flag anomalies: blurry/cut-off text, altered/crossed-out drug names or quantities, expired dates, missing doctor header/signature, controlled substance indicators, or dosage/quantity mismatches.\n' +
-          '6. Be conservative: only return "Match Verified" (verified: true) when the drug/salt, strength, recency, and prescriber details are all clearly legible and match.',
+          'You are an exact prescription verification assistant supporting a licensed pharmacist. Never fabricate patient or prescriber details. If handwriting is unclear or any field is missing, choose "Needs Pharmacist Review" and list the issues in anomalyFlags and unreadableFields.',
         input: [
-          media.contentBlock,
+          inputBlock,
           {
             type: 'text',
-            text:
-              `Verify this prescription against the requested medicine donation:\n` +
-              `- Requested Medicine: ${String(requestedMedicineName ?? '')}\n` +
-              `- Generic / Active Salts: ${String(requestedGenericName ?? '')}\n` +
-              `- Requested Strength: ${String(requestedStrength ?? '')}\n` +
-              `- Requested Quantity: ${String(requestedQuantity ?? '')}\n` +
-              `Return a strict, exact structured verification assessment including rawRxDateText and unreadableFields.`,
+            text: `Compare this prescription against the requested medicine:
+- Requested name: ${String(requestedMedicineName ?? '').slice(0, 140)}
+- Generic / salts: ${String(requestedGenericName ?? '').slice(0, 260)}
+- Strength: ${String(requestedStrength ?? '').slice(0, 60)}
+Today's date is ${new Date().toISOString().slice(0, 10)}. A prescription dated within the last 180 days is recent.`,
           },
         ],
         response_format: {
@@ -750,34 +528,18 @@ app.post('/api/ai/verify-prescription', async (req: Request, res: Response) => {
             type: 'object',
             properties: {
               verified: { type: 'boolean' },
-              verdict: {
-                type: 'string',
-                enum: ['Match Verified', 'Needs Pharmacist Review', 'Rejected / Mismatch'],
-              },
+              verdict: { type: 'string', enum: [...VALID_RX_VERDICTS] },
               patientName: { type: 'string' },
               prescriberName: { type: 'string' },
               prescriptionDate: { type: 'string' },
-              rawRxDateText: {
-                type: 'string',
-                description: 'Exact verbatim date text printed or written on the prescription.',
-              },
-              medicationsDetected: {
-                type: 'array',
-                items: { type: 'string' },
-              },
+              rawRxDateText: { type: 'string' },
+              medicationsDetected: { type: 'array', items: { type: 'string' } },
               matchesRequestedMedicine: { type: 'boolean' },
               matchesStrength: { type: 'boolean' },
               isDateRecent: { type: 'boolean' },
               hasPrescriberDetails: { type: 'boolean' },
-              anomalyFlags: {
-                type: 'array',
-                items: { type: 'string' },
-              },
-              unreadableFields: {
-                type: 'array',
-                items: { type: 'string' },
-                description: 'Fields that were blurry, obscured, handwritten illegibly, or missing.',
-              },
+              anomalyFlags: { type: 'array', items: { type: 'string' } },
+              unreadableFields: { type: 'array', items: { type: 'string' } },
               explanation: { type: 'string' },
             },
             required: [
@@ -786,7 +548,6 @@ app.post('/api/ai/verify-prescription', async (req: Request, res: Response) => {
               'patientName',
               'prescriberName',
               'prescriptionDate',
-              'rawRxDateText',
               'medicationsDetected',
               'matchesRequestedMedicine',
               'matchesStrength',
@@ -798,122 +559,169 @@ app.post('/api/ai/verify-prescription', async (req: Request, res: Response) => {
             ],
           },
         },
-      }
+      })
     );
 
+    const rawText = extractInteractionText(interaction);
     const parsed = parseJsonResponse<Record<string, unknown>>(
-      interaction.output_text,
-      'Prescription verification returned an empty response.'
+      rawText,
+      'Could not extract valid prescription verification details. Please upload a clearer photo.'
     );
-    if (media.normalizedPreviewUrl) {
-      parsed.normalizedPreviewUrl = media.normalizedPreviewUrl;
-    }
-    res.json(parsed);
+
+    const verdict = oneOf(parsed.verdict, VALID_RX_VERDICTS, 'Needs Pharmacist Review');
+    const result = {
+      verified: Boolean(parsed.verified) && verdict === 'Match Verified',
+      verdict,
+      patientName: typeof parsed.patientName === 'string' ? parsed.patientName.trim() : '',
+      prescriberName: typeof parsed.prescriberName === 'string' ? parsed.prescriberName.trim() : '',
+      prescriptionDate: normalizeExpiryIso(parsed.prescriptionDate),
+      rawRxDateText: typeof parsed.rawRxDateText === 'string' ? parsed.rawRxDateText.trim() : '',
+      medicationsDetected: toStringArray(parsed.medicationsDetected),
+      matchesRequestedMedicine: Boolean(parsed.matchesRequestedMedicine),
+      matchesStrength: Boolean(parsed.matchesStrength),
+      isDateRecent: Boolean(parsed.isDateRecent),
+      hasPrescriberDetails: Boolean(parsed.hasPrescriberDetails),
+      anomalyFlags: toStringArray(parsed.anomalyFlags),
+      unreadableFields: toStringArray(parsed.unreadableFields),
+      explanation:
+        typeof parsed.explanation === 'string' && parsed.explanation.trim()
+          ? parsed.explanation.trim()
+          : 'Prescription scan completed. Please verify seals and details during physical handoff.',
+      ...(normalized.normalizedPreviewUrl
+        ? { normalizedPreviewUrl: normalized.normalizedPreviewUrl }
+        : {}),
+    };
+
+    res.json(result);
   } catch (err) {
-    sendRouteError(res, err, 'Failed to verify prescription.');
+    const message = err instanceof Error ? err.message : 'Unable to verify prescription.';
+    res.status(classifyErrorStatus(message)).json({ error: message });
   }
 });
 
-// ---------------------------------------------------------------------------
-// 3. AI Anomaly & Abuse Audit Assistant
-// ---------------------------------------------------------------------------
-app.post('/api/ai/audit-anomaly', async (req: Request, res: Response) => {
+// Anomaly Audit using fast, exact, free-tier gemini-3.5-flash-lite
+app.post(
+  [
+    '/api/audit-anomaly',
+    '/api/audit',
+    '/api/anomaly-audit',
+    '/api/ai/audit-anomaly',
+    '/api/ai/audit',
+  ],
+  async (req, res) => {
   try {
-    const { itemType, record, existingFlags } = req.body ?? {};
-    if (!record || typeof record !== 'object') {
-      res.status(400).json({ error: 'Missing record payload to audit.' });
+    const { itemType, record, existingFlags } = req.body as {
+      itemType?: 'listing' | 'request';
+      record?: Record<string, unknown>;
+      existingFlags?: string[];
+    };
+
+    if (!itemType || !record || typeof record !== 'object') {
+      res.status(400).json({ error: 'itemType and record are required.' });
       return;
     }
 
-    const ai = getGeminiClient();
-    const interaction = await executeWithModelFallback(ai, {
-      model: 'gemini-3.5-flash',
-      store: false,
+    const ai = getAiClient();
+    const interaction = await runWithRetry(() =>
+      ai.interactions.create({
+        model: GEMINI_MODEL,
+        store: false,
         system_instruction:
-          'You are MediBridge Risk & Integrity Auditor. Review a medicine donation listing or allocation request for potential safety risks, fraud, hoarding, duplicate lots, controlled substance diversion, or OCR tampering. Return a concise, objective risk assessment and recommended action for a pharmacist/moderator.',
-        input:
-          `Audit this ${itemType === 'request' ? 'donation request' : 'medicine listing'}:\n` +
-          `${JSON.stringify(record)}\n` +
-          `Automated rule flags already detected: ${JSON.stringify(existingFlags ?? [])}`,
+          'You are a medicine donation safety and abuse-prevention reviewer. Assess shelf-life, packaging integrity, controlled-substance risk, quantity anomalies, and prescription completeness. Be concise and practical.',
+        input: `Audit this medicine donation ${itemType} record:
+Record: ${JSON.stringify(record).slice(0, 3000)}
+Existing rule flags: ${JSON.stringify(Array.isArray(existingFlags) ? existingFlags.slice(0, 12) : [])}`,
         response_format: {
           type: 'text',
           mime_type: 'application/json',
           schema: {
             type: 'object',
             properties: {
-              riskLevel: { type: 'string', enum: ['low', 'moderate', 'high'] },
+              riskLevel: { type: 'string', enum: [...VALID_RISK_LEVELS] },
               findings: { type: 'array', items: { type: 'string' } },
               recommendedAction: { type: 'string' },
             },
             required: ['riskLevel', 'findings', 'recommendedAction'],
           },
         },
-      }
+      })
     );
 
+    const rawText = extractInteractionText(interaction);
     const parsed = parseJsonResponse<Record<string, unknown>>(
-      interaction.output_text,
-      'Audit returned an empty response.'
+      rawText,
+      'Could not complete anomaly audit response.'
     );
-    res.json(parsed);
+
+    res.json({
+      riskLevel: oneOf(parsed.riskLevel, VALID_RISK_LEVELS, 'moderate'),
+      findings: toStringArray(parsed.findings),
+      recommendedAction:
+        typeof parsed.recommendedAction === 'string' && parsed.recommendedAction.trim()
+          ? parsed.recommendedAction.trim()
+          : 'Verify seals, expiry date, and documentation visually before approving.',
+    });
   } catch (err) {
-    sendRouteError(res, err, 'Failed to run anomaly audit.');
+    const message = err instanceof Error ? err.message : 'Unable to run anomaly audit.';
+    res.status(classifyErrorStatus(message)).json({ error: message });
   }
 });
 
-// Mount Vite in dev or serve built assets in production
-const isProd = process.env.NODE_ENV === 'production';
-if (!isProd) {
-  const { createServer: createViteServer } = await import('vite');
-  const vite = await createViteServer({
-    server: {
-      middlewareMode: true,
-      hmr: false,
-      ws: false,
-    },
-    appType: 'spa',
+// Consistent JSON 404 for unknown /api/* routes in both dev and production
+app.use('/api', (req, res) => {
+  res.status(404).json({
+    error: `API endpoint not found: ${req.method} ${req.originalUrl}`,
+    availableEndpoints: [
+      'GET /api/health',
+      'POST /api/ocr-medicine',
+      'POST /api/verify-rx',
+      'POST /api/audit-anomaly',
+    ],
   });
-  // Vite 8 injects /@vite/client and unconditionally calls transport.connect()
-  // even when hmr: false & ws: false, causing "WebSocket closed without opened."
-  // behind HTTPS dev proxies where no HMR WebSocket port is exposed.
-  app.get('/@vite/client', async (_req, res, next) => {
-    try {
-      const transformed = await vite.transformRequest('/@vite/client');
-      if (!transformed?.code) {
-        next();
-        return;
-      }
-      let patched = transformed.code.replace(
-        'transport.connect(createHMRHandler(handleMessage));',
-        '/* HMR WebSocket disabled in proxy dev mode */'
-      );
-      patched = patched.replace(
-        /else throw new SendBeforeConnectError\([^)]*\);/g,
-        'else return;'
-      );
-      res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
-      res.setHeader('Cache-Control', 'no-cache');
-      res.send(patched);
-    } catch (err) {
-      next(err);
+});
+
+// JSON error handler for body-parser / Express errors (e.g. 413 Payload Too Large)
+app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
+  if (!req.path.startsWith('/api/')) {
+    next(err);
+    return;
+  }
+  const status =
+    err && typeof err === 'object' && 'status' in err && typeof err.status === 'number'
+      ? err.status
+      : 500;
+  const message =
+    status === 413
+      ? 'Uploaded file is too large. Please upload a photo or PDF under 20 MB.'
+      : err instanceof Error
+        ? err.message
+        : 'Unexpected server error.';
+  res.status(status).json({ error: message });
+});
+
+async function startServer() {
+  const isProd = process.env.NODE_ENV === 'production';
+
+  if (!isProd) {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(__dirname, 'dist');
+    if (fs.existsSync(distDir)) {
+      app.use(express.static(distDir));
+      app.use((_req, res) => {
+        res.sendFile(path.join(distDir, 'index.html'));
+      });
     }
-  });
+  }
 
-  // Stub out dev PWA virtual modules so no HMR dev messages are triggered
-  app.get('/@vite-plugin-pwa/*', (_req, res) => {
-    res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
-    res.send('export default function() {}; export function registerSW() { return async () => {}; };');
-  });
-
-  app.use(vite.middlewares);
-} else {
-  const distPath = path.resolve(__dirname, 'dist');
-  app.use(express.static(distPath));
-  app.get('*', (_req, res) => {
-    res.sendFile(path.join(distPath, 'index.html'));
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`MediBridge server listening on http://localhost:${PORT} (${GEMINI_MODEL})`);
   });
 }
 
-app.listen(PORT, '0.0.0.0', () => {
-  console.log(`MediBridge server listening on http://localhost:${PORT}`);
-});
+void startServer();

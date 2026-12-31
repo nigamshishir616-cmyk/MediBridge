@@ -13,17 +13,16 @@ import {
   detectRequestAnomalies,
 } from './utils/anomaly';
 import {
-  approveRequestAtomic,
-  createListingDoc,
-  createRequestDoc,
-  deleteListingDoc,
+  approveRequestAtomically,
+  createListingInFirestore,
+  createRequestInFirestore,
+  deleteListingInFirestore,
   seedStarterListings,
   subscribeListings,
   subscribeUserRequests,
-  toggleListingStatus,
-  updateRequestStatus,
+  toggleListingStatusInFirestore,
+  updateRequestStatusInFirestore,
 } from './utils/firestoreService';
-import { buildSeedListings } from './data/seedData';
 import { Header } from './components/Header';
 import { BrowseView } from './components/BrowseView';
 import { DonateView } from './components/DonateView';
@@ -37,53 +36,50 @@ import { OfflineIndicator } from './components/OfflineIndicator';
 
 export default function App() {
   const [activeView, setActiveView] = useState<AppView>('browse');
-  const [authReady, setAuthReady] = useState(false);
   const [user, setUser] = useState<User | null>(null);
+  const [authReady, setAuthReady] = useState(false);
 
-  const [listings, setListings] = useState<MedicineListing[]>(() => buildSeedListings());
-  const [listingsLoading, setListingsLoading] = useState(false);
+  const [listings, setListings] = useState<MedicineListing[]>([]);
+  const [isLoadingListings, setIsLoadingListings] = useState(true);
   const [requests, setRequests] = useState<DonationRequest[]>([]);
   const [selectedListingId, setSelectedListingId] = useState<string | null>(null);
   const [isSeeding, setIsSeeding] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
 
   useEffect(() => {
-    const unsub = onAuthStateChanged(auth, (nextUser) => {
+    const unsubscribe = onAuthStateChanged(auth, (nextUser) => {
       setUser(nextUser);
       setAuthReady(true);
     });
-    return unsub;
+    return unsubscribe;
   }, []);
 
   useEffect(() => {
+    if (!authReady) return;
+    setIsLoadingListings(true);
     const unsub = subscribeListings(
-      (items) => {
-        if (items.length > 0) {
-          setListings(items);
-        }
-        setListingsLoading(false);
+      user?.uid ?? null,
+      (nextListings) => {
+        setListings(nextListings);
+        setIsLoadingListings(false);
       },
-      (msg) => {
-        setListingsLoading(false);
-        console.warn('Firestore sync note:', msg);
+      () => {
+        setIsLoadingListings(false);
       }
     );
     return unsub;
-  }, []);
+  }, [authReady, user?.uid]);
 
-  const uid = user?.uid;
   useEffect(() => {
-    if (!authReady || !uid) {
+    if (!authReady || !user?.uid) {
       setRequests([]);
       return;
     }
-    const unsub = subscribeUserRequests(
-      uid,
-      (items) => setRequests(items),
-      (msg) => setNotice(`Could not load requests: ${msg}`)
-    );
+    const unsub = subscribeUserRequests(user.uid, (nextRequests) => {
+      setRequests(nextRequests);
+    });
     return unsub;
-  }, [authReady, uid]);
+  }, [authReady, user?.uid]);
 
   useEffect(() => {
     if (!notice) return;
@@ -118,40 +114,48 @@ export default function App() {
       await signInWithGoogle();
       setNotice('Signed in with Google.');
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Sign-in cancelled.';
-      setNotice(`Sign-in failed: ${msg}`);
+      setNotice(
+        err instanceof Error ? `Sign-in failed: ${err.message}` : 'Unable to sign in.'
+      );
     }
   };
 
   const handleSignOut = async () => {
     try {
       await signOutUser();
+      setRequests([]);
       setNotice('Signed out.');
     } catch {
-      setNotice('Could not sign out.');
+      setNotice('Unable to sign out right now.');
     }
   };
 
   const handleSeedSamples = async () => {
-    if (!user || isSeeding) return;
+    if (!user) {
+      setNotice('Sign in with Google first to load sample medicine lots.');
+      return;
+    }
+    if (isSeeding) return;
     setIsSeeding(true);
     try {
       const count = await seedStarterListings(user);
       setNotice(`Loaded ${count} sample medicine lots into Firestore.`);
     } catch (err) {
-      setNotice(err instanceof Error ? err.message : 'Failed to load sample lots.');
+      setNotice(err instanceof Error ? err.message : 'Unable to seed sample lots.');
     } finally {
       setIsSeeding(false);
     }
   };
 
   const handleCreateListing = async (newListing: MedicineListing) => {
-    if (!user) throw new Error('Sign in with Google first.');
-    const createdId = await createListingDoc(user, newListing);
+    if (!user) {
+      throw new Error('Sign in with Google before publishing a medicine lot.');
+    }
+    const created = await createListingInFirestore(user, newListing);
     setActiveView('browse');
-    setSelectedListingId(createdId);
+    setSelectedListingId(created.id);
     setNotice(
-      `Published ${newListing.name} (${newListing.quantityAvailable} ${newListing.unitLabel}).`
+      `Published ${created.name} (${created.quantityAvailable} ${created.unitLabel}) to Firestore.`
     );
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
@@ -159,10 +163,12 @@ export default function App() {
   const handleSubmitRequest = async (
     payload: Omit<DonationRequest, 'id' | 'status' | 'createdAt' | 'updatedAt'>
   ) => {
-    if (!user) throw new Error('Sign in with Google first.');
+    if (!user) {
+      throw new Error('Sign in with Google before requesting a medicine lot.');
+    }
     const lot = listings.find((l) => l.id === payload.listingId);
     if (!lot) throw new Error('Listing not found.');
-    await createRequestDoc(user, lot, payload);
+    await createRequestInFirestore(user, lot, payload);
     setNotice(
       `Submitted request for ${payload.quantityRequested} ${payload.unitLabel} of ${payload.listingName}.`
     );
@@ -172,12 +178,12 @@ export default function App() {
     const target = requests.find((r) => r.id === requestId);
     if (!target) return;
     const lot = listings.find((l) => l.id === target.listingId);
-    if (!lot || lot.quantityAvailable < target.quantityRequested) {
-      setNotice('Not enough remaining units in this lot to approve the request.');
+    if (!lot) {
+      setNotice('Parent medicine listing could not be found.');
       return;
     }
     try {
-      await approveRequestAtomic(target, lot);
+      await approveRequestAtomically(target, lot);
       setNotice(
         `Approved ${target.quantityRequested} ${target.unitLabel} for ${target.recipientName}.`
       );
@@ -189,7 +195,7 @@ export default function App() {
   const handleCompleteRequest = async (requestId: string) => {
     const target = requests.find((r) => r.id === requestId);
     try {
-      await updateRequestStatus(requestId, 'Handed Off');
+      await updateRequestStatusInFirestore(requestId, 'Handed Off');
       if (target) setNotice(`Marked handoff complete for ${target.recipientName}.`);
     } catch (err) {
       setNotice(err instanceof Error ? err.message : 'Could not update request.');
@@ -199,7 +205,7 @@ export default function App() {
   const handleDeclineRequest = async (requestId: string) => {
     const target = requests.find((r) => r.id === requestId);
     try {
-      await updateRequestStatus(requestId, 'Declined');
+      await updateRequestStatusInFirestore(requestId, 'Declined');
       if (target) setNotice(`Updated request status for ${target.recipientName}.`);
     } catch (err) {
       setNotice(err instanceof Error ? err.message : 'Could not update request.');
@@ -207,19 +213,19 @@ export default function App() {
   };
 
   const handleTogglePauseListing = async (listingId: string) => {
-    const lot = listings.find((l) => l.id === listingId);
-    if (!lot) return;
+    const target = listings.find((l) => l.id === listingId);
+    if (!target) return;
     try {
-      await toggleListingStatus(lot);
+      await toggleListingStatusInFirestore(target);
     } catch (err) {
-      setNotice(err instanceof Error ? err.message : 'Could not update listing.');
+      setNotice(err instanceof Error ? err.message : 'Could not update listing status.');
     }
   };
 
   const handleDeleteListing = async (listingId: string) => {
     const target = listings.find((l) => l.id === listingId);
     try {
-      await deleteListingDoc(listingId);
+      await deleteListingInFirestore(listingId);
       if (selectedListingId === listingId) setSelectedListingId(null);
       if (target) setNotice(`Removed listing ${target.name}.`);
     } catch (err) {
@@ -245,7 +251,7 @@ export default function App() {
               listings={listings}
               activeRequestsCount={openRequestsCount}
               flaggedCount={flaggedCount}
-              isLoading={listingsLoading}
+              isLoading={!authReady || isLoadingListings}
               isSignedIn={Boolean(user)}
               isSeeding={isSeeding}
               onSelectListing={(listing) => setSelectedListingId(listing.id)}

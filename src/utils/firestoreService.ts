@@ -5,47 +5,98 @@ import {
   doc,
   limit,
   onSnapshot,
-  orderBy,
   query,
   serverTimestamp,
   setDoc,
   updateDoc,
   where,
   writeBatch,
-  type DocumentData,
 } from 'firebase/firestore';
 import type { User } from 'firebase/auth';
+import type {
+  DonationRequest,
+  DosageForm,
+  HandoffMethod,
+  MedicineCategory,
+  MedicineListing,
+  RequestStatus,
+} from '../types';
+import { CATEGORY_IMAGES, buildSeedListings } from '../data/seedData';
 import { db, handleFirestoreError, OperationType } from '../firebase';
-import type { DonationRequest, MedicineListing, RequestStatus } from '../types';
-import { buildSeedListings } from '../data/seedData';
-import { parseLocalDate } from './validity';
 
-const LISTINGS_COLLECTION = 'listings';
-const REQUESTS_COLLECTION = 'donationRequests';
+const ALLOWED_HANDOFF_OPTIONS: HandoffMethod[] = [
+  'Hospital Pickup',
+  'Donor Drop-off',
+  'Community Pharmacy Hub',
+];
 
-function clampString(val: string, max: number): string {
-  return val.trim().slice(0, max);
+function clampStr(value: string | undefined, maxLen: number): string {
+  return (value ?? '').trim().slice(0, maxLen);
 }
 
-function toIsoString(val: unknown): string {
-  if (val instanceof Timestamp) {
-    return val.toDate().toISOString();
-  }
-  if (typeof val === 'string') {
-    return val;
-  }
-  return new Date().toISOString();
+function isoDateToTimestamp(isoDate: string): Timestamp {
+  const safe = /^\d{4}-\d{2}-\d{2}$/.test(isoDate) ? isoDate : '2099-01-01';
+  return Timestamp.fromDate(new Date(`${safe}T23:59:59Z`));
 }
 
-function mapListing(id: string, data: DocumentData): MedicineListing {
+function timestampToIso(value: unknown, fallback = new Date().toISOString()): string {
+  if (value instanceof Timestamp) {
+    return value.toDate().toISOString();
+  }
+  if (typeof value === 'string' && value.length > 0) {
+    return value;
+  }
+  return fallback;
+}
+
+function imageForFormOrCategory(form: DosageForm, category: MedicineCategory): string {
+  if (form === 'Inhaler' || category === 'Respiratory') return CATEGORY_IMAGES.inhaler;
+  if (form === 'Liquid Bottle' || category === 'Chronic Care' || category === 'IV & Hydration') {
+    return CATEGORY_IMAGES.bottles;
+  }
+  if (form === 'Test Strips Box' || category === 'Diabetes') return CATEGORY_IMAGES.boxes;
+  return CATEGORY_IMAGES.blisters;
+}
+
+function sanitizeId(raw: string, prefix: string): string {
+  const cleaned = raw.replace(/[^a-zA-Z0-9_-]/g, '-').replace(/-+/g, '-').slice(0, 80);
+  return cleaned.length >= 2 ? cleaned : `${prefix}-${Date.now()}`;
+}
+
+export function generatePickupCode(): string {
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  let out = '';
+  for (let i = 0; i < 4; i++) {
+    out += chars[Math.floor(Math.random() * chars.length)];
+  }
+  return `MB-${out}`;
+}
+
+function mapDocToListing(id: string, data: Record<string, unknown>): MedicineListing {
+  const form = (data.form as DosageForm) || 'Tablets';
+  const category = (data.category as MedicineCategory) || 'Pain & Fever';
+  const rawImage = typeof data.imageUrl === 'string' ? data.imageUrl : '';
+  const safeImage =
+    rawImage.startsWith('http://') ||
+    rawImage.startsWith('https://') ||
+    rawImage.startsWith('/')
+      ? rawImage
+      : imageForFormOrCategory(form, category);
+
+  const rawHandoff = Array.isArray(data.handoffOptions)
+    ? data.handoffOptions.filter((v): v is HandoffMethod =>
+        ALLOWED_HANDOFF_OPTIONS.includes(v as HandoffMethod)
+      )
+    : undefined;
+
   return {
     id,
-    donorUid: String(data.donorUid ?? ''),
     name: String(data.name ?? ''),
     genericName: String(data.genericName ?? ''),
+    salts: typeof data.salts === 'string' ? data.salts : undefined,
     strength: String(data.strength ?? ''),
-    form: data.form,
-    category: data.category,
+    form,
+    category,
     originalIllness: String(data.originalIllness ?? ''),
     quantityPurchased: Number(data.quantityPurchased ?? 0),
     quantityAvailable: Number(data.quantityAvailable ?? 0),
@@ -53,151 +104,292 @@ function mapListing(id: string, data: DocumentData): MedicineListing {
     expiryDate: String(data.expiryDate ?? ''),
     lotNumber: String(data.lotNumber ?? ''),
     manufacturer: String(data.manufacturer ?? ''),
-    storage: data.storage,
+    storage: (data.storage as MedicineListing['storage']) || 'Room Temperature (15–25°C)',
     city: String(data.city ?? ''),
     pickupWindow: String(data.pickupWindow ?? ''),
+    pickupAddress: typeof data.pickupAddress === 'string' ? data.pickupAddress : undefined,
+    handoffOptions: rawHandoff && rawHandoff.length > 0 ? rawHandoff : undefined,
     donorName: String(data.donorName ?? ''),
-    donorType: data.donorType,
-    preferredRecipient: data.preferredRecipient,
+    donorType: (data.donorType as MedicineListing['donorType']) || 'Individual',
+    donorUid: typeof data.donorUid === 'string' ? data.donorUid : undefined,
+    preferredRecipient:
+      (data.preferredRecipient as MedicineListing['preferredRecipient']) || 'Anyone in Need',
     prescriptionRequired: Boolean(data.prescriptionRequired),
     sealedConfirmed: Boolean(data.sealedConfirmed),
     storageConfirmed: Boolean(data.storageConfirmed),
     labelLegibleConfirmed: Boolean(data.labelLegibleConfirmed),
     notes: String(data.notes ?? ''),
-    imageUrl: typeof data.imageUrl === 'string' ? data.imageUrl : undefined,
-    salts: typeof data.salts === 'string' ? data.salts : undefined,
+    imageUrl: safeImage,
     ocrScanned: typeof data.ocrScanned === 'boolean' ? data.ocrScanned : undefined,
     ocrExtractedExpiry:
       typeof data.ocrExtractedExpiry === 'string' ? data.ocrExtractedExpiry : undefined,
-    anomalyLevel: data.anomalyLevel,
+    anomalyLevel: data.anomalyLevel as MedicineListing['anomalyLevel'],
     anomalyFlags: Array.isArray(data.anomalyFlags)
-      ? data.anomalyFlags.filter((f): f is string => typeof f === 'string').slice(0, 8)
-      : [],
-    status: data.status,
-    createdAt: toIsoString(data.createdAt),
-    updatedAt: toIsoString(data.updatedAt),
+      ? data.anomalyFlags.filter((f): f is string => typeof f === 'string')
+      : undefined,
+    status: (data.status as MedicineListing['status']) || 'Available',
+    createdAt: timestampToIso(data.createdAt),
+    updatedAt: data.updatedAt ? timestampToIso(data.updatedAt) : undefined,
   };
 }
 
-function mapRequest(id: string, data: DocumentData): DonationRequest {
+function mapDocToRequest(id: string, data: Record<string, unknown>): DonationRequest {
   return {
     id,
     listingId: String(data.listingId ?? ''),
-    donorUid: String(data.donorUid ?? ''),
-    requesterUid: String(data.requesterUid ?? ''),
+    donorUid: typeof data.donorUid === 'string' ? data.donorUid : undefined,
+    requesterUid: typeof data.requesterUid === 'string' ? data.requesterUid : undefined,
     listingName: String(data.listingName ?? ''),
     listingStrength: String(data.listingStrength ?? ''),
     unitLabel: String(data.unitLabel ?? 'units'),
     quantityRequested: Number(data.quantityRequested ?? 0),
     recipientName: String(data.recipientName ?? ''),
-    recipientType: data.recipientType,
+    recipientType: (data.recipientType as DonationRequest['recipientType']) || 'Community Clinic',
     organizationId: String(data.organizationId ?? ''),
     contactInfo: String(data.contactInfo ?? ''),
-    urgency: data.urgency,
+    urgency: (data.urgency as DonationRequest['urgency']) || 'Routine',
     reason: String(data.reason ?? ''),
-    rxVerificationStatus: data.rxVerificationStatus,
+    handoffMethod: data.handoffMethod as HandoffMethod | undefined,
+    preferredPickupDate:
+      typeof data.preferredPickupDate === 'string' ? data.preferredPickupDate : undefined,
+    preferredPickupSlot:
+      typeof data.preferredPickupSlot === 'string' ? data.preferredPickupSlot : undefined,
+    pickupLocationNote:
+      typeof data.pickupLocationNote === 'string' ? data.pickupLocationNote : undefined,
+    pickupCode: typeof data.pickupCode === 'string' ? data.pickupCode : undefined,
+    rxVerificationStatus: data.rxVerificationStatus as DonationRequest['rxVerificationStatus'],
     rxSummary: typeof data.rxSummary === 'string' ? data.rxSummary : undefined,
-    anomalyLevel: data.anomalyLevel,
+    anomalyLevel: data.anomalyLevel as DonationRequest['anomalyLevel'],
     anomalyFlags: Array.isArray(data.anomalyFlags)
-      ? data.anomalyFlags.filter((f): f is string => typeof f === 'string').slice(0, 8)
-      : [],
-    status: data.status,
-    createdAt: toIsoString(data.createdAt),
-    updatedAt: toIsoString(data.updatedAt),
+      ? data.anomalyFlags.filter((f): f is string => typeof f === 'string')
+      : undefined,
+    status: (data.status as RequestStatus) || 'Pending Review',
+    createdAt: timestampToIso(data.createdAt),
+    updatedAt: timestampToIso(data.updatedAt),
   };
 }
 
-function buildExpiryTimestamp(expiryDate: string): Timestamp {
-  const parsed = parseLocalDate(expiryDate);
-  if (!parsed) {
-    throw new Error('Invalid expiration date format. Use YYYY-MM-DD.');
+function buildListingWritePayload(
+  listing: MedicineListing,
+  donorUid: string
+): Record<string, unknown> {
+  const safeQtyPurchased = Math.max(1, Math.min(1000000, Math.round(listing.quantityPurchased)));
+  const safeQtyAvailable = Math.max(
+    1,
+    Math.min(safeQtyPurchased, Math.round(listing.quantityAvailable))
+  );
+
+  const payload: Record<string, unknown> = {
+    name: clampStr(listing.name, 140),
+    genericName: clampStr(listing.genericName || listing.name, 160),
+    strength: clampStr(listing.strength, 60),
+    form: listing.form,
+    category: listing.category,
+    originalIllness: clampStr(listing.originalIllness, 200),
+    quantityPurchased: safeQtyPurchased,
+    quantityAvailable: safeQtyAvailable,
+    unitLabel: clampStr(listing.unitLabel, 30),
+    expiryDate: clampStr(listing.expiryDate, 10),
+    expiryTimestamp: isoDateToTimestamp(listing.expiryDate),
+    lotNumber: clampStr(listing.lotNumber.toUpperCase(), 60),
+    manufacturer: clampStr(listing.manufacturer || 'Not specified', 120),
+    storage: listing.storage,
+    city: clampStr(listing.city, 100),
+    pickupWindow: clampStr(listing.pickupWindow || 'By appointment', 120),
+    donorName: clampStr(listing.donorName, 100),
+    donorType: listing.donorType,
+    donorUid,
+    preferredRecipient: listing.preferredRecipient,
+    prescriptionRequired: Boolean(listing.prescriptionRequired),
+    sealedConfirmed: Boolean(listing.sealedConfirmed),
+    storageConfirmed: Boolean(listing.storageConfirmed),
+    labelLegibleConfirmed: Boolean(listing.labelLegibleConfirmed),
+    notes: clampStr(listing.notes, 1000),
+    status: 'Available',
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+
+  if (listing.salts && listing.salts.trim().length > 0) {
+    payload.salts = clampStr(listing.salts, 260);
   }
-  // Noon local time avoids timezone boundary dips near the 180-day cutoff
-  const noon = new Date(parsed.getFullYear(), parsed.getMonth(), parsed.getDate(), 12, 0, 0);
-  return Timestamp.fromDate(noon);
-}
+  if (listing.pickupAddress && listing.pickupAddress.trim().length > 0) {
+    payload.pickupAddress = clampStr(listing.pickupAddress, 200);
+  }
+  if (listing.handoffOptions && listing.handoffOptions.length > 0) {
+    const validOptions = Array.from(
+      new Set(
+        listing.handoffOptions.filter((opt) => ALLOWED_HANDOFF_OPTIONS.includes(opt))
+      )
+    ).slice(0, 3);
+    if (validOptions.length > 0) {
+      payload.handoffOptions = validOptions;
+    }
+  }
+  // Never store base64 blobs in Firestore; only store short safe URLs if <= 400 chars
+  if (
+    listing.imageUrl &&
+    listing.imageUrl.length <= 400 &&
+    !listing.imageUrl.startsWith('data:')
+  ) {
+    payload.imageUrl = listing.imageUrl;
+  }
+  if (typeof listing.ocrScanned === 'boolean') {
+    payload.ocrScanned = listing.ocrScanned;
+  }
+  if (listing.ocrExtractedExpiry && listing.ocrExtractedExpiry.trim().length > 0) {
+    payload.ocrExtractedExpiry = clampStr(listing.ocrExtractedExpiry, 20);
+  }
+  if (listing.anomalyLevel) {
+    payload.anomalyLevel = listing.anomalyLevel;
+  }
+  if (listing.anomalyFlags && listing.anomalyFlags.length > 0) {
+    payload.anomalyFlags = listing.anomalyFlags
+      .slice(0, 10)
+      .map((f) => clampStr(f, 240));
+  }
 
-function sanitizeId(raw: string): string {
-  return raw.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 128);
-}
-
-function sanitizeLot(raw: string): string {
-  const cleaned = raw.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '-').slice(0, 40);
-  return cleaned.length >= 2 ? cleaned : 'LOT-00';
+  return payload;
 }
 
 export function subscribeListings(
-  onData: (listings: MedicineListing[]) => void,
-  onError: (message: string) => void
+  currentUid: string | null,
+  onUpdate: (listings: MedicineListing[]) => void,
+  onError?: (err: unknown) => void
 ): () => void {
-  const q = query(
-    collection(db, LISTINGS_COLLECTION),
-    orderBy('createdAt', 'desc'),
-    limit(60)
+  const publicMap = new Map<string, MedicineListing>();
+  const ownMap = new Map<string, MedicineListing>();
+
+  const emit = () => {
+    const merged = new Map<string, MedicineListing>(publicMap);
+    ownMap.forEach((item, id) => merged.set(id, item));
+    const list = Array.from(merged.values()).sort((a, b) =>
+      b.createdAt.localeCompare(a.createdAt)
+    );
+    onUpdate(list);
+  };
+
+  const publicQuery = query(
+    collection(db, 'listings'),
+    where('status', 'in', ['Available', 'Fully Allocated']),
+    limit(100)
   );
-  return onSnapshot(
-    q,
+
+  const unsubPublic = onSnapshot(
+    publicQuery,
     (snapshot) => {
-      const items = snapshot.docs.map((d) => mapListing(d.id, d.data()));
-      onData(items);
+      publicMap.clear();
+      snapshot.forEach((docSnap) => {
+        publicMap.set(docSnap.id, mapDocToListing(docSnap.id, docSnap.data()));
+      });
+      emit();
     },
     (error) => {
-      onError(error.message);
-      handleFirestoreError(error, OperationType.LIST, LISTINGS_COLLECTION);
+      if (onError) onError(error);
+      try {
+        handleFirestoreError(error, OperationType.LIST, 'listings');
+      } catch {
+        // Already logged cleanly
+      }
     }
   );
+
+  let unsubOwn: (() => void) | null = null;
+  if (currentUid) {
+    const ownQuery = query(
+      collection(db, 'listings'),
+      where('donorUid', '==', currentUid),
+      limit(50)
+    );
+    unsubOwn = onSnapshot(
+      ownQuery,
+      (snapshot) => {
+        ownMap.clear();
+        snapshot.forEach((docSnap) => {
+          ownMap.set(docSnap.id, mapDocToListing(docSnap.id, docSnap.data()));
+        });
+        emit();
+      },
+      (error) => {
+        if (onError) onError(error);
+        try {
+          handleFirestoreError(error, OperationType.LIST, 'listings');
+        } catch {
+          // Already logged cleanly
+        }
+      }
+    );
+  }
+
+  return () => {
+    unsubPublic();
+    if (unsubOwn) unsubOwn();
+  };
 }
 
 export function subscribeUserRequests(
   uid: string,
-  onData: (requests: DonationRequest[]) => void,
-  onError: (message: string) => void
+  onUpdate: (requests: DonationRequest[]) => void,
+  onError?: (err: unknown) => void
 ): () => void {
-  let asDonor: DonationRequest[] = [];
-  let asRequester: DonationRequest[] = [];
+  const donorMap = new Map<string, DonationRequest>();
+  const requesterMap = new Map<string, DonationRequest>();
 
-  const emitMerged = () => {
-    const map = new Map<string, DonationRequest>();
-    for (const r of asDonor) map.set(r.id, r);
-    for (const r of asRequester) map.set(r.id, r);
-    const merged = Array.from(map.values()).sort(
-      (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+  const emit = () => {
+    const merged = new Map<string, DonationRequest>(donorMap);
+    requesterMap.forEach((req, id) => merged.set(id, req));
+    const list = Array.from(merged.values()).sort((a, b) =>
+      b.createdAt.localeCompare(a.createdAt)
     );
-    onData(merged);
+    onUpdate(list);
   };
 
   const donorQuery = query(
-    collection(db, REQUESTS_COLLECTION),
+    collection(db, 'donationRequests'),
     where('donorUid', '==', uid),
-    limit(50)
+    limit(100)
   );
   const requesterQuery = query(
-    collection(db, REQUESTS_COLLECTION),
+    collection(db, 'donationRequests'),
     where('requesterUid', '==', uid),
-    limit(50)
+    limit(100)
   );
 
   const unsubDonor = onSnapshot(
     donorQuery,
-    (snap) => {
-      asDonor = snap.docs.map((d) => mapRequest(d.id, d.data()));
-      emitMerged();
+    (snapshot) => {
+      donorMap.clear();
+      snapshot.forEach((docSnap) => {
+        donorMap.set(docSnap.id, mapDocToRequest(docSnap.id, docSnap.data()));
+      });
+      emit();
     },
     (error) => {
-      onError(error.message);
-      handleFirestoreError(error, OperationType.LIST, REQUESTS_COLLECTION);
+      if (onError) onError(error);
+      try {
+        handleFirestoreError(error, OperationType.LIST, 'donationRequests');
+      } catch {
+        // Already logged cleanly
+      }
     }
   );
 
   const unsubRequester = onSnapshot(
     requesterQuery,
-    (snap) => {
-      asRequester = snap.docs.map((d) => mapRequest(d.id, d.data()));
-      emitMerged();
+    (snapshot) => {
+      requesterMap.clear();
+      snapshot.forEach((docSnap) => {
+        requesterMap.set(docSnap.id, mapDocToRequest(docSnap.id, docSnap.data()));
+      });
+      emit();
     },
     (error) => {
-      onError(error.message);
-      handleFirestoreError(error, OperationType.LIST, REQUESTS_COLLECTION);
+      if (onError) onError(error);
+      try {
+        handleFirestoreError(error, OperationType.LIST, 'donationRequests');
+      } catch {
+        // Already logged cleanly
+      }
     }
   );
 
@@ -207,226 +399,65 @@ export function subscribeUserRequests(
   };
 }
 
-export async function createListingDoc(
+export async function createListingInFirestore(
   user: User,
   listing: MedicineListing
-): Promise<string> {
-  const docId = sanitizeId(`med_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`);
-  const path = `${LISTINGS_COLLECTION}/${docId}`;
-  const docRef = doc(db, LISTINGS_COLLECTION, docId);
-
-  const payload: Record<string, unknown> = {
-    donorUid: user.uid,
-    name: clampString(listing.name, 120),
-    genericName: clampString(listing.genericName || listing.name, 160),
-    strength: clampString(listing.strength, 60),
-    form: listing.form,
-    category: listing.category,
-    originalIllness: clampString(listing.originalIllness, 200),
-    quantityPurchased: Math.max(1, Math.min(100000, Math.round(listing.quantityPurchased))),
-    quantityAvailable: Math.max(
-      1,
-      Math.min(Math.round(listing.quantityPurchased), Math.round(listing.quantityAvailable))
-    ),
-    unitLabel: clampString(listing.unitLabel, 30),
-    expiryDate: listing.expiryDate,
-    expiryTimestamp: buildExpiryTimestamp(listing.expiryDate),
-    lotNumber: sanitizeLot(listing.lotNumber),
-    manufacturer: clampString(listing.manufacturer || 'Not specified', 120),
-    storage: listing.storage,
-    city: clampString(listing.city, 100),
-    pickupWindow: clampString(listing.pickupWindow || 'By appointment', 100),
-    donorName: clampString(listing.donorName || user.displayName || 'Community Donor', 100),
-    donorType: listing.donorType,
-    preferredRecipient: listing.preferredRecipient,
-    prescriptionRequired: Boolean(listing.prescriptionRequired),
-    sealedConfirmed: true,
-    storageConfirmed: true,
-    labelLegibleConfirmed: true,
-    notes: clampString(listing.notes || '', 1000),
-    status: 'Available',
-    createdAt: serverTimestamp(),
-    updatedAt: serverTimestamp(),
-  };
-
-  if (listing.imageUrl) {
-    payload.imageUrl = clampString(listing.imageUrl, 300);
-  }
-  if (listing.salts) {
-    payload.salts = clampString(listing.salts, 260);
-  }
-  if (typeof listing.ocrScanned === 'boolean') {
-    payload.ocrScanned = listing.ocrScanned;
-  }
-  if (listing.ocrExtractedExpiry) {
-    payload.ocrExtractedExpiry = clampString(listing.ocrExtractedExpiry, 10);
-  }
-  if (listing.anomalyLevel) {
-    payload.anomalyLevel = listing.anomalyLevel;
-  }
-  if (Array.isArray(listing.anomalyFlags) && listing.anomalyFlags.length > 0) {
-    payload.anomalyFlags = listing.anomalyFlags
-      .map((f) => clampString(String(f), 200))
-      .slice(0, 8);
-  }
-
+): Promise<MedicineListing> {
+  const id = sanitizeId(
+    listing.id && !listing.id.startsWith('draft')
+      ? `${listing.id}-${Math.random().toString(36).slice(2, 6)}`
+      : `lot-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    'lot'
+  );
+  const path = `listings/${id}`;
+  const payload = buildListingWritePayload(listing, user.uid);
   try {
-    await setDoc(docRef, payload);
-    return docId;
+    await setDoc(doc(db, 'listings', id), payload);
+    const nowIso = new Date().toISOString();
+    return {
+      ...listing,
+      id,
+      donorUid: user.uid,
+      status: 'Available',
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, path);
   }
 }
 
 export async function seedStarterListings(user: User): Promise<number> {
-  const starters = buildSeedListings().slice(0, 6);
+  const starters = buildSeedListings();
   const batch = writeBatch(db);
-
   for (const item of starters) {
-    const docId = sanitizeId(item.id);
-    const ref = doc(db, LISTINGS_COLLECTION, docId);
-    batch.set(ref, {
-      donorUid: user.uid,
-      name: clampString(item.name, 120),
-      genericName: clampString(item.genericName, 160),
-      strength: clampString(item.strength, 60),
-      form: item.form,
-      category: item.category,
-      originalIllness: clampString(item.originalIllness, 200),
-      quantityPurchased: item.quantityPurchased,
-      quantityAvailable: item.quantityAvailable,
-      unitLabel: clampString(item.unitLabel, 30),
-      expiryDate: item.expiryDate,
-      expiryTimestamp: buildExpiryTimestamp(item.expiryDate),
-      lotNumber: sanitizeLot(item.lotNumber),
-      manufacturer: clampString(item.manufacturer, 120),
-      storage: item.storage,
-      city: clampString(item.city, 100),
-      pickupWindow: clampString(item.pickupWindow, 100),
-      donorName: clampString(item.donorName, 100),
-      donorType: item.donorType,
-      preferredRecipient: item.preferredRecipient,
-      prescriptionRequired: item.prescriptionRequired,
-      sealedConfirmed: true,
-      storageConfirmed: true,
-      labelLegibleConfirmed: true,
-      notes: clampString(item.notes, 1000),
-      ...(item.imageUrl ? { imageUrl: clampString(item.imageUrl, 300) } : {}),
-      status: 'Available',
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
+    const id = sanitizeId(`${item.id}-${user.uid.slice(0, 6)}`, 'seed');
+    const payload = buildListingWritePayload(
+      {
+        ...item,
+        handoffOptions: item.handoffOptions ?? ['Hospital Pickup', 'Donor Drop-off'],
+      },
+      user.uid
+    );
+    batch.set(doc(db, 'listings', id), payload);
   }
-
   try {
     await batch.commit();
     return starters.length;
   } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, LISTINGS_COLLECTION);
+    handleFirestoreError(error, OperationType.WRITE, 'listings');
   }
 }
 
-export async function createRequestDoc(
-  user: User,
-  listing: MedicineListing,
-  payload: Omit<DonationRequest, 'id' | 'status' | 'createdAt' | 'updatedAt'>
-): Promise<string> {
-  if (!listing.donorUid) {
-    throw new Error('Listing donor information is missing.');
-  }
-  const docId = sanitizeId(`req_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`);
-  const path = `${REQUESTS_COLLECTION}/${docId}`;
-  const ref = doc(db, REQUESTS_COLLECTION, docId);
-
-  try {
-    await setDoc(ref, {
-      listingId: listing.id,
-      donorUid: listing.donorUid,
-      requesterUid: user.uid,
-      listingName: clampString(listing.name, 120),
-      listingStrength: clampString(listing.strength, 60),
-      unitLabel: clampString(listing.unitLabel, 30),
-      quantityRequested: Math.max(1, Math.min(listing.quantityAvailable, Math.round(payload.quantityRequested))),
-      recipientName: clampString(payload.recipientName, 120),
-      recipientType: payload.recipientType,
-      organizationId: clampString(payload.organizationId || '', 60),
-      contactInfo: clampString(payload.contactInfo, 160),
-      urgency: payload.urgency,
-      reason: clampString(payload.reason, 1000),
-      ...(payload.rxVerificationStatus
-        ? { rxVerificationStatus: payload.rxVerificationStatus }
-        : {}),
-      ...(payload.rxSummary ? { rxSummary: clampString(payload.rxSummary, 500) } : {}),
-      ...(payload.anomalyLevel ? { anomalyLevel: payload.anomalyLevel } : {}),
-      ...(Array.isArray(payload.anomalyFlags) && payload.anomalyFlags.length > 0
-        ? {
-            anomalyFlags: payload.anomalyFlags
-              .map((f) => clampString(String(f), 200))
-              .slice(0, 8),
-          }
-        : {}),
-      status: 'Pending Review',
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
-    return docId;
-  } catch (error) {
-    handleFirestoreError(error, OperationType.CREATE, path);
-  }
-}
-
-/**
- * Atomically approves a request and deducts quantityAvailable on its parent listing
- * to satisfy the getAfter() invariant in firestore.rules.
- */
-export async function approveRequestAtomic(
-  request: DonationRequest,
+export async function toggleListingStatusInFirestore(
   listing: MedicineListing
 ): Promise<void> {
-  const updatedQty = listing.quantityAvailable - request.quantityRequested;
-  if (updatedQty < 0) {
-    throw new Error('Not enough remaining units in this lot to approve the request.');
-  }
-  const nextListingStatus = updatedQty === 0 ? 'Fully Allocated' : listing.status;
-
-  const batch = writeBatch(db);
-  batch.update(doc(db, LISTINGS_COLLECTION, listing.id), {
-    quantityAvailable: updatedQty,
-    status: nextListingStatus,
-    updatedAt: serverTimestamp(),
-  });
-  batch.update(doc(db, REQUESTS_COLLECTION, request.id), {
-    status: 'Approved',
-    updatedAt: serverTimestamp(),
-  });
-
+  if (listing.status === 'Fully Allocated') return;
+  const nextStatus: MedicineListing['status'] =
+    listing.status === 'Available' ? 'Paused' : 'Available';
+  const path = `listings/${listing.id}`;
   try {
-    await batch.commit();
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, `${REQUESTS_COLLECTION}/${request.id}`);
-  }
-}
-
-export async function updateRequestStatus(
-  requestId: string,
-  status: Extract<RequestStatus, 'Declined' | 'Handed Off'>
-): Promise<void> {
-  const path = `${REQUESTS_COLLECTION}/${requestId}`;
-  try {
-    await updateDoc(doc(db, REQUESTS_COLLECTION, requestId), {
-      status,
-      updatedAt: serverTimestamp(),
-    });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, path);
-  }
-}
-
-export async function toggleListingStatus(listing: MedicineListing): Promise<void> {
-  const nextStatus = listing.status === 'Paused' ? 'Available' : 'Paused';
-  const path = `${LISTINGS_COLLECTION}/${listing.id}`;
-  try {
-    await updateDoc(doc(db, LISTINGS_COLLECTION, listing.id), {
+    await updateDoc(doc(db, 'listings', listing.id), {
       status: nextStatus,
       updatedAt: serverTimestamp(),
     });
@@ -435,20 +466,138 @@ export async function toggleListingStatus(listing: MedicineListing): Promise<voi
   }
 }
 
-export async function deleteListingDoc(listingId: string): Promise<void> {
-  const path = `${LISTINGS_COLLECTION}/${listingId}`;
+export async function deleteListingInFirestore(listingId: string): Promise<void> {
+  const path = `listings/${listingId}`;
   try {
-    await deleteDoc(doc(db, LISTINGS_COLLECTION, listingId));
+    await deleteDoc(doc(db, 'listings', listingId));
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, path);
   }
 }
 
-export async function deleteRequestDoc(requestId: string): Promise<void> {
-  const path = `${REQUESTS_COLLECTION}/${requestId}`;
+export async function createRequestInFirestore(
+  user: User,
+  listing: MedicineListing,
+  payload: Omit<DonationRequest, 'id' | 'status' | 'createdAt' | 'updatedAt'>
+): Promise<DonationRequest> {
+  if (!listing.donorUid) {
+    throw new Error('This listing does not have an assigned donor account.');
+  }
+  const id = sanitizeId(`req-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, 'req');
+  const path = `donationRequests/${id}`;
+  const pickupCode =
+    payload.pickupCode && /^MB-[A-Z0-9]{4}$/.test(payload.pickupCode)
+      ? payload.pickupCode
+      : generatePickupCode();
+
+  const docData: Record<string, unknown> = {
+    listingId: listing.id,
+    donorUid: listing.donorUid,
+    requesterUid: user.uid,
+    listingName: clampStr(listing.name, 140),
+    listingStrength: clampStr(listing.strength, 60),
+    unitLabel: clampStr(listing.unitLabel, 30),
+    quantityRequested: Math.max(
+      1,
+      Math.min(listing.quantityAvailable, Math.round(payload.quantityRequested))
+    ),
+    recipientName: clampStr(payload.recipientName, 120),
+    recipientType: payload.recipientType,
+    organizationId: clampStr(payload.organizationId, 80),
+    contactInfo: clampStr(payload.contactInfo, 160),
+    urgency: payload.urgency,
+    reason: clampStr(payload.reason, 1000),
+    pickupCode,
+    status: 'Pending Review',
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+
+  if (payload.handoffMethod && ALLOWED_HANDOFF_OPTIONS.includes(payload.handoffMethod)) {
+    docData.handoffMethod = payload.handoffMethod;
+  }
+  if (
+    payload.preferredPickupDate &&
+    /^\d{4}-\d{2}-\d{2}$/.test(payload.preferredPickupDate)
+  ) {
+    docData.preferredPickupDate = payload.preferredPickupDate;
+  }
+  if (payload.preferredPickupSlot && payload.preferredPickupSlot.trim().length > 0) {
+    docData.preferredPickupSlot = clampStr(payload.preferredPickupSlot, 60);
+  }
+  if (payload.pickupLocationNote && payload.pickupLocationNote.trim().length > 0) {
+    docData.pickupLocationNote = clampStr(payload.pickupLocationNote, 200);
+  }
+  if (payload.rxVerificationStatus) {
+    docData.rxVerificationStatus = payload.rxVerificationStatus;
+  }
+  if (payload.rxSummary && payload.rxSummary.trim().length > 0) {
+    docData.rxSummary = clampStr(payload.rxSummary, 500);
+  }
+  if (payload.anomalyLevel) {
+    docData.anomalyLevel = payload.anomalyLevel;
+  }
+  if (payload.anomalyFlags && payload.anomalyFlags.length > 0) {
+    docData.anomalyFlags = payload.anomalyFlags
+      .slice(0, 10)
+      .map((f) => clampStr(f, 240));
+  }
+
   try {
-    await deleteDoc(doc(db, REQUESTS_COLLECTION, requestId));
+    await setDoc(doc(db, 'donationRequests', id), docData);
+    const nowIso = new Date().toISOString();
+    return {
+      ...payload,
+      id,
+      donorUid: listing.donorUid,
+      requesterUid: user.uid,
+      pickupCode,
+      status: 'Pending Review',
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
   } catch (error) {
-    handleFirestoreError(error, OperationType.DELETE, path);
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function approveRequestAtomically(
+  request: DonationRequest,
+  listing: MedicineListing
+): Promise<void> {
+  const nextQty = listing.quantityAvailable - request.quantityRequested;
+  if (nextQty < 0) {
+    throw new Error('Not enough remaining units in this lot to approve the request.');
+  }
+  const batch = writeBatch(db);
+  batch.update(doc(db, 'listings', listing.id), {
+    quantityAvailable: nextQty,
+    status: nextQty === 0 ? 'Fully Allocated' : listing.status,
+    updatedAt: serverTimestamp(),
+  });
+  batch.update(doc(db, 'donationRequests', request.id), {
+    status: 'Approved',
+    updatedAt: serverTimestamp(),
+  });
+
+  try {
+    await batch.commit();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `donationRequests/${request.id}`);
+  }
+}
+
+export async function updateRequestStatusInFirestore(
+  requestId: string,
+  status: 'Handed Off' | 'Declined'
+): Promise<void> {
+  const path = `donationRequests/${requestId}`;
+  try {
+    await updateDoc(doc(db, 'donationRequests', requestId), {
+      status,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
   }
 }

@@ -650,7 +650,7 @@ export const BrowseView: React.FC<BrowseViewProps> = ({
                   onClick={onSignIn}
                   className="px-5 py-2.5 text-sm font-medium text-white bg-[#0F5C4D] hover:bg-[#0B463B] rounded-md transition-colors cursor-pointer"
                 >
-                  Sign In with Google to Add Lots
+                  Enable Local Profile to Add Lots
                 </button>
               )}
             </div>

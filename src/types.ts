@@ -34,6 +34,11 @@ export type RequestUrgency = 'Routine' | 'Urgent' | 'Critical';
 
 export type RequestStatus = 'Pending Review' | 'Approved' | 'Handed Off' | 'Declined';
 
+export type HandoffMethod =
+  | 'Hospital Pickup'
+  | 'Donor Drop-off'
+  | 'Community Pharmacy Hub';
+
 export type ValidityTier = 'long' | 'standard' | 'rejected';
 
 export interface ValidityEvaluation {
@@ -112,6 +117,8 @@ export interface MedicineListing {
   storage: StorageCondition;
   city: string;
   pickupWindow: string;
+  pickupAddress?: string;
+  handoffOptions?: HandoffMethod[];
   donorName: string;
   donorType: DonorType;
   preferredRecipient: RecipientPreference;
@@ -152,6 +159,11 @@ export interface DonationRequest {
   anomalyLevel?: AnomalyLevel;
   anomalyFlags?: string[];
   status: RequestStatus;
+  handoffMethod?: HandoffMethod;
+  preferredPickupDate?: string;
+  preferredPickupSlot?: string;
+  pickupLocationNote?: string;
+  pickupCode?: string;
   createdAt: string;
   updatedAt: string;
 }

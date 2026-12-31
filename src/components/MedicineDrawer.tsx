@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 import type {
   DonationRequest,
+  HandoffMethod,
   MedicineListing,
   RecipientType,
   RequestUrgency,
@@ -27,6 +28,8 @@ import {
   OCR_ACCEPT_ATTRIBUTE,
 } from '../utils/imageCompress';
 import { detectListingAnomalies } from '../utils/anomaly';
+import { postJson } from '../utils/apiClient';
+import { generatePickupCode } from '../utils/firestoreService';
 import { evaluateExpiry, formatFullDate } from '../utils/validity';
 
 interface MedicineDrawerProps {
@@ -51,6 +54,23 @@ const RECIPIENT_TYPES: RecipientType[] = [
 
 const URGENCY_OPTIONS: RequestUrgency[] = ['Routine', 'Urgent', 'Critical'];
 
+const DEFAULT_HANDOFF_OPTIONS: HandoffMethod[] = [
+  'Hospital Pickup',
+  'Donor Drop-off',
+];
+
+const PICKUP_SLOTS = [
+  'Morning (9:00 AM – 12:00 PM)',
+  'Afternoon (12:00 PM – 4:00 PM)',
+  'Evening (4:00 PM – 7:00 PM)',
+];
+
+function getTomorrowIso(): string {
+  const date = new Date();
+  date.setDate(date.getDate() + 1);
+  return date.toISOString().slice(0, 10);
+}
+
 export const MedicineDrawer: React.FC<MedicineDrawerProps> = ({
   listing,
   allListings,
@@ -70,9 +90,14 @@ export const MedicineDrawer: React.FC<MedicineDrawerProps> = ({
   const [organizationId, setOrganizationId] = useState('');
   const [contactInfo, setContactInfo] = useState('');
   const [urgency, setUrgency] = useState<RequestUrgency>('Routine');
+  const [handoffMethod, setHandoffMethod] = useState<HandoffMethod>('Hospital Pickup');
+  const [preferredPickupDate, setPreferredPickupDate] = useState<string>(getTomorrowIso);
+  const [preferredPickupSlot, setPreferredPickupSlot] = useState<string>(PICKUP_SLOTS[0]);
+  const [pickupLocationNote, setPickupLocationNote] = useState('');
   const [reason, setReason] = useState('');
   const [error, setError] = useState('');
   const [submitted, setSubmitted] = useState(false);
+  const [submittedPickupCode, setSubmittedPickupCode] = useState('');
   const [submitting, setSubmitting] = useState(false);
 
   // AI Prescription OCR Verification state
@@ -102,9 +127,16 @@ export const MedicineDrawer: React.FC<MedicineDrawerProps> = ({
     setOrganizationId('');
     setContactInfo('');
     setUrgency('Routine');
+    setHandoffMethod(
+      listing.handoffOptions?.length ? listing.handoffOptions[0] : 'Hospital Pickup'
+    );
+    setPreferredPickupDate(getTomorrowIso());
+    setPreferredPickupSlot(PICKUP_SLOTS[0]);
+    setPickupLocationNote('');
     setReason('');
     setError('');
     setSubmitted(false);
+    setSubmittedPickupCode('');
     setRxPreview(null);
     setRxVerifying(false);
     setRxError('');
@@ -132,6 +164,10 @@ export const MedicineDrawer: React.FC<MedicineDrawerProps> = ({
   const listingAnomalies = detectListingAnomalies(listing, allListings);
   const canRequest = listing.status === 'Available' && listing.quantityAvailable > 0;
   const isInstitution = recipientType !== 'Individual in Need';
+  const availableHandoffOptions: HandoffMethod[] =
+    listing.handoffOptions && listing.handoffOptions.length > 0
+      ? listing.handoffOptions
+      : DEFAULT_HANDOFF_OPTIONS;
 
   const handleRxUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -154,27 +190,17 @@ export const MedicineDrawer: React.FC<MedicineDrawerProps> = ({
       const prepared = await compressImageForOcr(file);
       setRxPreview(prepared.previewUrl);
 
-      const res = await fetch('/api/ai/verify-prescription', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          imageBase64: prepared.base64,
-          mimeType: prepared.mimeType,
-          requestedMedicineName: listing.name,
-          requestedGenericName: listing.salts || listing.genericName,
-          requestedStrength: listing.strength,
-          requestedQuantity: `${quantityRequested} ${listing.unitLabel}`,
-        }),
+      const payload = await postJson<RxVerificationResult>('/api/verify-rx', {
+        base64: prepared.base64,
+        mimeType: prepared.mimeType,
+        requestedMedicineName: listing.name,
+        requestedGenericName: listing.salts || listing.genericName,
+        requestedStrength: listing.strength,
       });
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || 'Could not verify prescription.');
+      if (payload.normalizedPreviewUrl) {
+        setRxPreview(payload.normalizedPreviewUrl);
       }
-      const verified = data as RxVerificationResult;
-      if (verified.normalizedPreviewUrl) {
-        setRxPreview(verified.normalizedPreviewUrl);
-      }
-      setRxResult(verified);
+      setRxResult(payload);
     } catch (err) {
       setRxPreview(null);
       setRxError(err instanceof Error ? err.message : 'Unable to verify prescription.');
@@ -198,7 +224,7 @@ export const MedicineDrawer: React.FC<MedicineDrawerProps> = ({
     setError('');
 
     if (!isSignedIn) {
-      setError('Sign in with Google to submit a donation request.');
+      setError('Enable your local profile to submit a donation request.');
       return;
     }
     if (!recipientName.trim() || recipientName.trim().length < 2) {
@@ -249,6 +275,7 @@ export const MedicineDrawer: React.FC<MedicineDrawerProps> = ({
           ? 'watch'
           : 'clean';
 
+    const pickupCode = generatePickupCode();
     setSubmitting(true);
     try {
       await onSubmitRequest({
@@ -263,6 +290,11 @@ export const MedicineDrawer: React.FC<MedicineDrawerProps> = ({
         contactInfo: contactInfo.trim(),
         urgency,
         reason: reason.trim(),
+        handoffMethod,
+        preferredPickupDate: preferredPickupDate || undefined,
+        preferredPickupSlot: preferredPickupSlot || undefined,
+        pickupLocationNote: pickupLocationNote.trim() || undefined,
+        pickupCode,
         rxVerificationStatus: rxStatus,
         rxSummary: rxResult?.explanation
           ? rxResult.explanation.slice(0, 480)
@@ -272,6 +304,7 @@ export const MedicineDrawer: React.FC<MedicineDrawerProps> = ({
         anomalyLevel,
         anomalyFlags: anomalyFlags.slice(0, 8),
       });
+      setSubmittedPickupCode(pickupCode);
       setSubmitted(true);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to submit request.');
@@ -463,6 +496,17 @@ export const MedicineDrawer: React.FC<MedicineDrawerProps> = ({
                 </dd>
               </div>
               <div className="py-3 flex justify-between gap-4">
+                <dt className="text-[#667785]">Physical handoff</dt>
+                <dd className="text-[#0F1B24] text-right">
+                  <span>{availableHandoffOptions.join(', ')}</span>
+                  {listing.pickupAddress && (
+                    <span className="block text-xs text-[#667785] mt-0.5">
+                      Landmark: {listing.pickupAddress}
+                    </span>
+                  )}
+                </dd>
+              </div>
+              <div className="py-3 flex justify-between gap-4">
                 <dt className="text-[#667785]">Donor</dt>
                 <dd className="text-[#0F1B24] text-right">
                   {listing.donorName} ({listing.donorType})
@@ -512,6 +556,33 @@ export const MedicineDrawer: React.FC<MedicineDrawerProps> = ({
                   Your request for {listing.name} has been saved under Pending Review with
                   prescription status: <strong>{deriveRxStatus()}</strong>.
                 </p>
+                <div className="p-3.5 bg-white border border-[#0F5C4D]/25 rounded-md space-y-1 text-xs text-[#465764]">
+                  <p className="font-semibold text-[#0F1B24]">
+                    Physical pickup confirmation
+                  </p>
+                  {submittedPickupCode && (
+                    <p>
+                      Pickup code:{' '}
+                      <span className="font-mono font-semibold text-[#0F5C4D] tracking-wide">
+                        {submittedPickupCode}
+                      </span>
+                    </p>
+                  )}
+                  <p>
+                    Method: <span className="text-[#0F1B24] font-medium">{handoffMethod}</span>
+                  </p>
+                  {preferredPickupDate && (
+                    <p>
+                      Preferred slot:{' '}
+                      <span className="text-[#0F1B24] font-medium">
+                        {formatFullDate(preferredPickupDate)} · {preferredPickupSlot}
+                      </span>
+                    </p>
+                  )}
+                  <p className="text-[11px] text-[#667785] pt-0.5">
+                    Show this code during in-person handoff once approved.
+                  </p>
+                </div>
                 <div className="flex flex-wrap gap-3 pt-1">
                   <button
                     type="button"
@@ -545,7 +616,7 @@ export const MedicineDrawer: React.FC<MedicineDrawerProps> = ({
                   onClick={onSignIn}
                   className="px-4 py-2 text-sm font-medium text-white bg-[#0F5C4D] hover:bg-[#0B463B] rounded-md transition-colors cursor-pointer"
                 >
-                  Sign In with Google
+                  Continue with Local Profile
                 </button>
               </div>
             ) : !canRequest ? (
@@ -884,6 +955,96 @@ export const MedicineDrawer: React.FC<MedicineDrawerProps> = ({
                       value={contactInfo}
                       onChange={(e) => setContactInfo(e.target.value)}
                       placeholder="pharmacy@clinic.org or phone"
+                      className="w-full px-3 py-2 text-sm bg-white border border-[#C9D3D9] rounded-md focus:outline-none focus:ring-2 focus:ring-[#0F5C4D]"
+                    />
+                  </div>
+                </div>
+
+                {/* Physical Pickup Scheduling */}
+                <div className="p-4 bg-[#F7F8F9] border border-[#E0E6EA] rounded-lg space-y-3">
+                  <div>
+                    <p className="text-xs font-semibold text-[#0F1B24]">
+                      Physical pickup scheduling
+                    </p>
+                    <p className="text-[11px] text-[#667785]">
+                      Choose how and when you plan to collect this medicine in person.
+                    </p>
+                  </div>
+
+                  <div className="flex flex-wrap gap-2">
+                    {availableHandoffOptions.map((option) => {
+                      const active = handoffMethod === option;
+                      return (
+                        <button
+                          key={option}
+                          type="button"
+                          onClick={() => setHandoffMethod(option)}
+                          aria-pressed={active}
+                          className={`px-3 py-1.5 text-xs font-medium rounded-md border transition-colors cursor-pointer ${
+                            active
+                              ? 'bg-[#0F5C4D] border-[#0F5C4D] text-white'
+                              : 'bg-white border-[#C9D3D9] text-[#465764] hover:border-[#0F5C4D]'
+                          }`}
+                        >
+                          {option}
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label
+                        htmlFor="req-pickup-date"
+                        className="block text-xs font-medium text-[#0F1B24] mb-1"
+                      >
+                        Preferred date
+                      </label>
+                      <input
+                        id="req-pickup-date"
+                        type="date"
+                        min={new Date().toISOString().slice(0, 10)}
+                        value={preferredPickupDate}
+                        onChange={(e) => setPreferredPickupDate(e.target.value)}
+                        className="w-full px-3 py-2 text-sm bg-white border border-[#C9D3D9] rounded-md focus:outline-none focus:ring-2 focus:ring-[#0F5C4D]"
+                      />
+                    </div>
+
+                    <div>
+                      <label
+                        htmlFor="req-pickup-slot"
+                        className="block text-xs font-medium text-[#0F1B24] mb-1"
+                      >
+                        Time slot
+                      </label>
+                      <select
+                        id="req-pickup-slot"
+                        value={preferredPickupSlot}
+                        onChange={(e) => setPreferredPickupSlot(e.target.value)}
+                        className="w-full px-3 py-2 text-sm bg-white border border-[#C9D3D9] rounded-md focus:outline-none focus:ring-2 focus:ring-[#0F5C4D]"
+                      >
+                        {PICKUP_SLOTS.map((slot) => (
+                          <option key={slot} value={slot}>
+                            {slot}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+
+                  <div>
+                    <label
+                      htmlFor="req-pickup-note"
+                      className="block text-xs font-medium text-[#0F1B24] mb-1"
+                    >
+                      Pickup or drop-off location note (optional)
+                    </label>
+                    <input
+                      id="req-pickup-note"
+                      type="text"
+                      value={pickupLocationNote}
+                      onChange={(e) => setPickupLocationNote(e.target.value)}
+                      placeholder="e.g., Pharmacy counter gate 2, volunteer courier name, or hub reference"
                       className="w-full px-3 py-2 text-sm bg-white border border-[#C9D3D9] rounded-md focus:outline-none focus:ring-2 focus:ring-[#0F5C4D]"
                     />
                   </div>

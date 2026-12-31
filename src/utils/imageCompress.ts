@@ -1,5 +1,5 @@
 export const OCR_ACCEPT_ATTRIBUTE =
-  'image/*,.heic,.heif,.avif,.bmp,.tif,.tiff,.jfif,.pjpeg,.webp,.png,.jpg,.jpeg,.gif,.svg,.pdf,application/pdf';
+  'image/*,.heic,.haik,.heif,.hif,.avif,.bmp,.dib,.tif,.tiff,.jfif,.pjpeg,.webp,.png,.jpg,.jpeg,.gif,.svg,.ico,.pdf,application/pdf';
 
 const EXT_TO_MIME: Record<string, string> = {
   jpg: 'image/jpeg',
@@ -15,6 +15,7 @@ const EXT_TO_MIME: Record<string, string> = {
   dib: 'image/bmp',
   avif: 'image/avif',
   heic: 'image/heic',
+  haik: 'image/heic',
   heif: 'image/heif',
   hif: 'image/heif',
   tif: 'image/tiff',
@@ -48,6 +49,7 @@ export interface PreparedOcrMedia {
 export function detectFileMimeType(file: File): string {
   const declared = (file.type || '').toLowerCase().trim();
   if (declared === 'image/jpg' || declared === 'image/pjpeg') return 'image/jpeg';
+  if (declared === 'image/haik') return 'image/heic';
   if (declared.startsWith('image/') || declared === 'application/pdf') return declared;
 
   const dotIdx = file.name.lastIndexOf('.');

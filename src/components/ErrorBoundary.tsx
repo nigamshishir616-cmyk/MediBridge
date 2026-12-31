@@ -28,7 +28,7 @@ export class ErrorBoundary extends React.Component<
           <div className="max-w-md w-full bg-white border border-[#E0E6EA] rounded-lg p-8 space-y-4">
             <h1 className="font-display text-2xl font-medium">Something went wrong</h1>
             <p className="text-sm text-[#465764] leading-relaxed">
-              The application encountered an unexpected database or permission error. Please reload the page and make sure you are signed in with a verified Google account.
+              The application encountered an unexpected error. Please reload the page to continue.
             </p>
             <button
               type="button"
